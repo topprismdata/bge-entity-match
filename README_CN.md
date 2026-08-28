@@ -1,5 +1,7 @@
 # BGE 实体匹配
 
+> **语言 / Language:** 中文为主 · [English README](README.md)
+
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0%2B-EE4C2C.svg)](https://pytorch.org/)
 [![sentence-transformers](https://img.shields.io/badge/sentence--transformers-2.2%2B-FF6F00.svg)](https://www.sbert.net/)

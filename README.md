@@ -4,6 +4,9 @@
 
 # BGE Entity Match
 
+> **Language / 语言:** English primary · [中文 README](README_CN.md)
+
+
 **A business entity resolution engine for building canonical enterprise
 world models from noisy records.**
 
