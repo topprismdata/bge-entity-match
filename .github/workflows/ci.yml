@@ -1,0 +1,21 @@
+name: CI
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  syntax:
+    # 仓库当前无测试套件（heavy deps: torch/transformers 不进 CI）；
+    # 本 job 只做语法完整性检查，作为 WP00 CI 模板的第一步。
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile all sources
+        run: python -m compileall -q scripts
+      - name: "Guard: no secrets in repo"
+        run: |
+          ! grep -rInE "(sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})" --include="*.py" --include="*.md" --include="*.yaml" .
