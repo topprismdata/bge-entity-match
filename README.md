@@ -220,6 +220,34 @@ python scripts/cached_match.py match \
   --output results.csv
 ```
 
+### Structured Store & Address Match (Geocoding-Free + Address Graph + Conformal SLA)
+
+For same-brand / multi-system retail store matching with imprecise Chinese addresses (e.g., township stores, dual-frontage malls, cross-district mislabeling), use `scripts/match_structured.py` with a domain YAML ontology:
+
+``` bash
+HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false python3 scripts/match_structured.py \
+  --query data.xlsx --q-sheet Sheet2 \
+  --candidates data.xlsx --c-sheet Sheet1 \
+  --q-id store_code --q-name store_name --q-name2 amap_name \
+  --q-addr address --q-addr2 amap_address --q-district district --q-town town \
+  --c-id retail_code --c-name retail_name --c-addr retail_addr --c-district district \
+  --ontology configs/ontology_default.yaml \
+  --rerank-mode cascade \
+  --output matched_side_by_side.xlsx
+```
+
+Optional Active Learning + Split Conformal Prediction calibration (`scripts/calibrate_fusion.py`):
+
+``` bash
+# 1. Export top-N uncertain pairs for labeling
+python3 scripts/calibrate_fusion.py export-queue --match-xlsx matched_side_by_side.xlsx --output al_queue.xlsx --n 20
+
+# 2. Fit meta-fusion weights + Conformal auto-accept threshold (FMR <= alpha)
+python3 scripts/calibrate_fusion.py fit --labeled al_queue_labeled.xlsx --alpha 0.02 --output configs/calibrator.json
+```
+
+See [docs/DESIGN.md](docs/DESIGN.md) for architecture details, [AGENTS.md](AGENTS.md) for agent/developer guardrails, and [docs/paper_draft_pathA.md](docs/paper_draft_pathA.md) for the research blueprint.
+
 ------------------------------------------------------------------------
 
 ## Operating modes
@@ -236,6 +264,11 @@ python scripts/cached_match.py match \
 
   CrossEncoder Comparison             city-partitioned BGE vs BGE +
                                       reranker comparison
+
+  Structured Match (v2)               geocoding-free structured parsing +
+                                      canonical address graph + cascade
+                                      reranking + Hungarian 1-to-1 +
+                                      Conformal SLA calibration
   -----------------------------------------------------------------------
 
 ------------------------------------------------------------------------
