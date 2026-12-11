@@ -1,0 +1,44 @@
+# Default Retail Entity & Address Ontology Configuration
+# Customize or extend this YAML per brand/region without modifying Python code.
+
+# 1. Retail group -> sub-brands / store format prefixes to normalize & strip
+brand_noise:
+  - 股份有限公司
+  - 有限责任公司
+  - 有限公司
+  - 连锁超市
+  - 超级市场
+  - 大卖场
+  - 便利店
+  - 超市
+  - 商场
+  - 商店
+  - 门店
+
+# Canonical sub-brand mapping: keyword -> canonical sub-brand label
+subbrand_map: {}
+
+# 2. Administrative division aliases (e.g., county-level city converted to district)
+district_alias: {}
+
+# 3. Road aliases & common OCR/typo normalizations
+typo_alias:
+  付: 附
+
+# 4. City / province prefixes to strip from local store names & addresses
+region_prefixes: []
+
+# 5. Scoring weights (must sum close to 1.0)
+weights:
+  ce_full: 0.30
+  ce_addr: 0.12
+  slot_score: 0.30
+  graph_sim: 0.13
+  bge_full: 0.08
+  bge_addr: 0.07
+  same_district_bonus: 0.02
+
+# 6. Decision thresholds
+thresholds:
+  unmatched: 0.62
+  high_confidence: 0.76

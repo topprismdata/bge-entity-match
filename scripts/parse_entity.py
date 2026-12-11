@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""
+Structured Store Name & Chinese Address Parser (Phase 1 of bge-entity-match v2).
+
+Design references:
+  - Meituan POI practice: 3-part store name decomposition (Brand/Subbrand + Landmark + Sequence)
+  - JD.com address patents & Alibaba MGeo (GeoETA): hierarchical Chinese address element parsing
+    (District / Town / Road / House Number / AOI) + relative directional noise stripping
+  - Configurable YAML Ontology: zero-hardcoding adaptation across retail chains & regions
+"""
+import difflib
+import os
+import re
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import yaml
+
+try:
+    from pypinyin import lazy_pinyin
+    _HAS_PYPINYIN = True
+except Exception:
+    _HAS_PYPINYIN = False
+
+
+def to_pinyin(text: str) -> str:
+    """Return toneless lowercase pinyin for CJK homophone tolerance."""
+    if not _HAS_PYPINYIN or not text:
+        return ""
+    return "".join(lazy_pinyin(text)).lower()
+
+DEFAULT_ONTOLOGY_PATH = Path(__file__).resolve().parent.parent / "configs" / "ontology_default.yaml"
+
+CN_NUM_MAP = {
+    "一": "1", "二": "2", "三": "3", "四": "4", "五": "5",
+    "六": "6", "七": "7", "八": "8", "九": "9", "十": "10",
+}
+
+GENERIC_ROADS = {"街道", "道路", "马路", "临街", "公路", "大道", "大街"}
+
+AOI_SUFFIX_PATTERN = (
+    r"([\u4e00-\u9fffA-Za-z0-9]{2,10}(?:"
+    r"万达广场|万科广场|宝龙广场|宝龙城市广场|吾悦广场|丰金广场|保利广场|"
+    r"购物中心|商业广场|商贸大厦|商住大厦|商务中心|商贸城|"
+    r"广场|小区|花园|花苑|苑|社区|华府|新居|家园|山庄|府邸|蓝湾|海岸|"
+    r"世家|新城|商城|商厦|大厦|国际|龙城|福园|现代城|艺境|铭仕城|"
+    r"会所|百货大楼|驻地|村))"
+)
+
+
+def load_ontology(path: Optional[str] = None) -> Dict[str, Any]:
+    """Load ontology YAML config with safe defaults."""
+    cfg_path = Path(path) if path else DEFAULT_ONTOLOGY_PATH
+    if not cfg_path.exists():
+        return {
+            "brand_noise": [],
+            "subbrand_map": {},
+            "district_alias": {},
+            "typo_alias": {},
+            "region_prefixes": [],
+            "weights": {
+                "ce_full": 0.38, "ce_addr": 0.22, "slot_score": 0.25,
+                "bge_full": 0.08, "bge_addr": 0.07, "same_district_bonus": 0.02,
+            },
+            "thresholds": {"unmatched": 0.56, "high_confidence": 0.78},
+        }
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    return data
+
+
+def normalize_district(district: Any, ontology: Dict[str, Any]) -> str:
+    if district is None or (isinstance(district, float) and district != district):
+        return ""
+    s = str(district).strip()
+    alias = ontology.get("district_alias", {}) or {}
+    return alias.get(s, s)
+
+
+def normalize_common(text: Any, ontology: Dict[str, Any]) -> str:
+    """Full-width normalization, Chinese branch numeral normalization, and ontology typo aliases."""
+    if text is None or (isinstance(text, float) and text != text):
+        return ""
+    t = str(text).strip()
+    if not t or t.lower() == "nan":
+        return ""
+    t = t.translate(str.maketrans("０１２３４５６７８９（）()＃", "0123456789(())#"))
+    t = re.sub(
+        r"([一二三四五六七八九十])(店|号|期)",
+        lambda m: CN_NUM_MAP[m.group(1)] + m.group(2),
+        t,
+    )
+    for src, dst in (ontology.get("typo_alias", {}) or {}).items():
+        t = t.replace(src, dst)
+    return t
+
+
+def parse_store_name(
+    raw_name: Any,
+    ontology: Dict[str, Any],
+    known_districts: Optional[List[str]] = None,
+) -> Dict[str, str]:
+    """
+    Meituan-style 3-part store name parser:
+      raw_name -> {subbrand, branch_loc, branch_seq}
+    """
+    t = normalize_common(raw_name, ontology)
+    if not t:
+        return {"subbrand": "", "branch_loc": "", "branch_seq": ""}
+
+    # 1. Detect canonical subbrand
+    subbrand = ""
+    for kw, canonical in (ontology.get("subbrand_map", {}) or {}).items():
+        if kw in t:
+            subbrand = canonical
+            break
+
+    # 2. Prefer parenthesized branch suffix when meaningful, e.g. 烟台家家悦(黄务隆中店)
+    m = re.search(r"\(([^()]+)\)", t)
+    core = m.group(1).strip() if (m and len(m.group(1).strip()) >= 2) else t
+
+    # 3. Strip region prefixes and brand noise
+    strip_terms = list(ontology.get("region_prefixes", []) or []) + list(
+        ontology.get("brand_noise", []) or []
+    )
+    for term in sorted(strip_terms, key=len, reverse=True):
+        if term:
+            core = core.replace(term, "")
+    core = re.sub(r"(分店|店)$", "", core)
+    core = re.sub(r"[\s\.\-_·]+", "", core)
+
+    # 4. Separate trailing branch sequence number (e.g. 牟平2 -> loc='牟平', seq='2')
+    seq_m = re.search(r"(\d+)号?$", core)
+    branch_seq = seq_m.group(1) if seq_m else ""
+    loc = re.sub(r"\d+号?$", "", core).strip()
+
+    # 5. Strip leading district prefix ONLY if >= 2 non-digit chars remain
+    loc_nodist = loc
+    dist_variants = set()
+    if known_districts:
+        for d in known_districts:
+            if d:
+                dist_variants.add(d)
+                if len(d) >= 3 and d[-1] in ("区", "市", "县"):
+                    dist_variants.add(d[:-1])
+        dist_variants.update({"开发区", "高新区"})
+        for d in sorted(dist_variants, key=len, reverse=True):
+            if loc_nodist.startswith(d) and len(loc_nodist) - len(d) >= 2:
+                loc_nodist = loc_nodist[len(d):]
+                break
+
+    # If the remaining loc is itself a bare district name (e.g. 蓬莱3店 -> loc='蓬莱', seq='3'),
+    # keep the sequence attached (e.g. '蓬莱3') so it NEVER falsely matches other stores in 蓬莱!
+    final_loc = loc_nodist if loc_nodist else loc
+    if final_loc in dist_variants and branch_seq:
+        final_loc = f"{final_loc}{branch_seq}"
+
+    return {
+        "subbrand": subbrand,
+        "branch_loc": final_loc,
+        "branch_seq": branch_seq,
+    }
+
+
+class AddressParser:
+    """
+    Hierarchical Chinese Address Parser.
+    Supports optional MGeo GeoETA (damo/mgeo_geographic_elements_tagging_chinese_base)
+    with deterministic regex/ontology fallback.
+    """
+
+    def __init__(self, ontology: Dict[str, Any], known_districts: Optional[List[str]] = None, use_mgeo: bool = False):
+        self.ontology = ontology
+        self.known_districts = known_districts or []
+        self._mgeo_pipe = None
+        if use_mgeo:
+            try:
+                from modelscope.pipelines import pipeline
+                from modelscope.utils.constant import Tasks
+
+                self._mgeo_pipe = pipeline(
+                    task=Tasks.token_classification,
+                    model="damo/mgeo_geographic_elements_tagging_chinese_base",
+                )
+            except Exception as e:
+                print(f"[WARN] MGeo unavailable ({e}); falling back to rule-based parser.")
+
+    def parse(self, raw_addr: Any) -> Dict[str, Any]:
+        t = normalize_common(raw_addr, self.ontology)
+        if not t:
+            return {"town": "", "roads": [], "house_nums": [], "aois": [], "clean_addr": ""}
+
+        # Strip relative directional noise (e.g., 西北侧140米, 对面, 附近)
+        t_clean = re.sub(
+            r"(东|南|西|北|东北|西北|东南|西南|东侧|西侧|南侧|北侧|内|旁|旁边|对面|附近|以东|以西|以南|以北)\s*\d*米?",
+            " ",
+            t,
+        )
+        for pref in (self.ontology.get("region_prefixes", []) or []):
+            t_clean = t_clean.replace(pref, "")
+
+        town = ""
+        roads: List[str] = []
+        hnums: List[str] = []
+        aois: List[str] = []
+
+        # Optional MGeo GeoETA tagging
+        if self._mgeo_pipe is not None:
+            try:
+                res = self._mgeo_pipe(input=t_clean)
+                for item in res.get("output", []):
+                    etype = item.get("type", "")
+                    span = item.get("span", "").strip()
+                    if not span:
+                        continue
+                    if etype == "town" and not town:
+                        town = span.replace("办事处", "")
+                    elif etype == "road":
+                        roads.append(span)
+                    elif etype == "roadno":
+                        hnums.append(re.sub(r"[号#]", "", span))
+                    elif etype in ("poi", "subpoi", "community"):
+                        aois.append(span)
+            except Exception:
+                pass
+
+        # Deterministic rule extraction (also supplements MGeo)
+        if not town:
+            town_m = re.findall(r"([\u4e00-\u9fff]{2,5}(?:街道办事处|街道|镇|乡))", t_clean)
+            if town_m:
+                town = town_m[0].replace("办事处", "")
+
+        # Strip administrative / scenic prefixes before road regex to avoid swallowing prefixes
+        # e.g. '省龙口市徐福街' -> '徐福街', '海黄金海岸碧海路' -> '碧海路'
+        t_road_src = re.sub(
+            r"(?:[\u4e00-\u9fff]{1,5}(?:省|市|区|县|街道办事处|街道|镇|乡)|旅游度假区|经济技术开发区|高新技术产业开发区|黄金海岸|东海|开发区|高新区)",
+            " ",
+            t_clean,
+        )
+        rule_roads = re.findall(
+            r"([\u4e00-\u9fff0-9]{1,6}(?:中路|东路|西路|南路|北路|大街|大道|路|街|省道|国道|县道|线))",
+            t_road_src,
+        )
+        for r in rule_roads:
+            if r not in GENERIC_ROADS and len(r) >= 2 and r not in roads:
+                roads.append(r)
+
+        rule_nums = re.findall(r"(\d+(?:-\d+)?)\s*(?:号|#|附\d+号?)", t)
+        if not rule_nums:
+            rule_nums = re.findall(r"(?:路|街|大道)(\d+(?:-\d+)?)", t)
+        for h in rule_nums:
+            h_clean = re.sub(r"[号#]", "", h)
+            if h_clean and h_clean not in hnums:
+                hnums.append(h_clean)
+
+        rule_aois = re.findall(AOI_SUFFIX_PATTERN, t_clean)
+        dist_variants = set(self.known_districts) | {"开发区", "高新区"}
+        for d in list(dist_variants):
+            if len(d) >= 3 and d[-1] in ("区", "市", "县"):
+                dist_variants.add(d[:-1])
+        for a in rule_aois:
+            for d in sorted(dist_variants, key=len, reverse=True):
+                if a.startswith(d) and len(a) - len(d) >= 2:
+                    a = a[len(d):]
+                    break
+            if len(a) >= 2 and a not in aois:
+                aois.append(a)
+
+        return {
+            "town": town,
+            "roads": list(dict.fromkeys(roads)),
+            "house_nums": list(dict.fromkeys(hnums)),
+            "aois": list(dict.fromkeys(aois)),
+            "clean_addr": re.sub(r"\s+", " ", t_clean).strip(),
+        }
+
+
+def _list_overlap(list_a: List[str], list_b: List[str]) -> Tuple[float, List[str]]:
+    if not list_a or not list_b:
+        return 0.0, []
+    hits: List[str] = []
+    best = 0.0
+    for a in list_a:
+        pa = to_pinyin(a) if len(a) >= 2 else ""
+        for b in list_b:
+            if a == b:
+                best = 1.0
+                hits.append(a)
+            elif (len(a) >= 2 and a in b) or (len(b) >= 2 and b in a):
+                best = max(best, 0.85)
+                hits.append(a if len(a) <= len(b) else b)
+            elif pa and len(b) >= 2 and pa == to_pinyin(b):
+                best = max(best, 0.95)
+                hits.append(f"{a}≈{b}(同音)")
+            else:
+                r = difflib.SequenceMatcher(None, a, b).ratio()
+                if r >= 0.72:
+                    best = max(best, r)
+                    hits.append(f"{a}≈{b}")
+    return best, list(dict.fromkeys(hits))
+
+
+def compute_slot_alignment(q_parsed: Dict[str, Any], c_parsed: Dict[str, Any]) -> Tuple[float, str]:
+    """
+    Slot-level alignment score + human-readable evidence string.
+    Priority: AOI/Landmark (0.45) > Road (0.25) > House Number (0.15) > Town (0.10) > Branch Seq (0.05).
+    """
+    evidences: List[str] = []
+
+    q_landmarks = list(dict.fromkeys(q_parsed.get("aois", []) + q_parsed.get("branch_locs", [])))
+    c_landmarks = list(dict.fromkeys(c_parsed.get("aois", []) + c_parsed.get("branch_locs", [])))
+    aoi_s, aoi_hits = _list_overlap(q_landmarks, c_landmarks)
+    if aoi_hits:
+        evidences.append(f"✓地标/AOI({','.join(aoi_hits[:2])})")
+
+    q_roads = q_parsed.get("roads", [])
+    c_roads = c_parsed.get("roads", [])
+    road_s, road_hits = _list_overlap(q_roads, c_roads)
+    if road_hits:
+        evidences.append(f"✓道路({','.join(road_hits[:2])})")
+    elif q_roads and c_roads:
+        evidences.append(f"△道路不同({q_roads[0]} vs {c_roads[0]})")
+
+    num_s, num_hits = _list_overlap(q_parsed.get("house_nums", []), c_parsed.get("house_nums", []))
+    if num_hits:
+        evidences.append(f"✓门牌({','.join(num_hits[:2])}号)")
+
+    town_hit = False
+    t_q = (q_parsed.get("town") or "").replace("街道", "").replace("镇", "")
+    t_c = (c_parsed.get("town") or "").replace("街道", "").replace("镇", "")
+    if t_q and t_c and (t_q in t_c or t_c in t_q):
+        town_hit = True
+        evidences.append(f"✓乡镇({t_c})")
+
+    seq_hit = False
+    q_seqs = q_parsed.get("branch_seqs", [])
+    c_seqs = c_parsed.get("branch_seqs", [])
+    if q_seqs and c_seqs:
+        common_seq = [s for s in c_seqs if s in q_seqs]
+        if common_seq:
+            seq_hit = True
+            evidences.append(f"✓序号({common_seq[0]}店)")
+        else:
+            # Penalize explicit sequence conflict (e.g., 水道2店 vs 水道1店)
+            aoi_s *= 0.85
+
+    # Normalize slot score: AOI/landmark match is the primary spatial anchor
+    # (prevents penalizing "dual-frontage" malls/compounds where road names differ)
+    base = 0.45 * aoi_s + 0.25 * road_s + 0.15 * num_s + (0.10 if town_hit else 0.0) + (0.05 if seq_hit else 0.0)
+    if aoi_s >= 0.85:
+        score = min(1.0, max(base, 0.70 + 0.20 * road_s + 0.10 * num_s))
+    elif road_s >= 0.85 and num_s >= 0.85:
+        score = min(1.0, max(base, 0.78 + 0.15 * aoi_s))
+    else:
+        score = base
+    ev_str = " | ".join(evidences) if evidences else "无显式槽位命中"
+    return round(score, 4), ev_str
+
+
+def format_parsed_summary(p: Dict[str, Any]) -> str:
+    locs = ",".join(p.get("branch_locs", [])[:2]) or "-"
+    seqs = ",".join(p.get("branch_seqs", [])[:1])
+    roads = ",".join(p.get("roads", [])[:2]) or "-"
+    nums = ",".join(p.get("house_nums", [])[:2]) or "-"
+    aois = ",".join(p.get("aois", [])[:2]) or "-"
+    return f"地标:{locs}{seqs} | 路:{roads} | 门牌:{nums} | AOI:{aois}"

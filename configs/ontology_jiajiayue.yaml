@@ -1,0 +1,61 @@
+# Jiajiayue (Yantai) Retail Ontology Configuration
+# Demonstrates zero-code domain adaptation via YAML ontology.
+
+brand_noise:
+  - 家家悦大卖场
+  - 家家悦世伴超市
+  - 家家悦超市
+  - 家家悦
+  - SPAR
+  - spar
+  - 世伴
+  - 宝宝悦
+  - 好惠星
+  - 智慧微超
+  - 美妍世家
+  - 超市
+  - 有限公司
+
+subbrand_map:
+  家家悦大卖场: 家家悦
+  家家悦世伴超市: 世伴
+  家家悦超市: 家家悦
+  家家悦: 家家悦
+  SPAR: SPAR
+  spar: SPAR
+  世伴: 世伴
+  宝宝悦: 宝宝悦
+  好惠星: 好惠星
+  智慧微超: 智慧微超
+  美妍世家: 美妍世家
+
+district_alias:
+  蓬莱市: 蓬莱区
+
+typo_alias:
+  马各庄: 马格庄
+  姜各庄: 姜格庄
+  天成花园: 天成花苑
+  登州府第: 登州府邸
+  港城大道: 东莱大道
+  文兴街: 文兴路
+  富顺苑: 盛福苑
+  付: 附
+
+region_prefixes:
+  - 山东省
+  - 烟台市
+  - 烟台
+
+weights:
+  ce_full: 0.30
+  ce_addr: 0.12
+  slot_score: 0.30
+  graph_sim: 0.13
+  bge_full: 0.08
+  bge_addr: 0.07
+  same_district_bonus: 0.02
+
+thresholds:
+  unmatched: 0.62
+  high_confidence: 0.76

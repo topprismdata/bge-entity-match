@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""
+Geocoding-Free Heterogeneous Address Graph (Phase 2 of bge-entity-match).
+
+Inspired by:
+  - Amazon (EMNLP 2024): "Pretraining and Finetuning Language Models on Geospatial Networks
+    for Accurate Address Matching" — framing fuzzy/incomplete addresses as an address graph.
+  - Baidu Maps (KDD 2022): ERNIE-GeoL heterogeneous spatial entity graph.
+  - Geo-ER (2022): neighborhood graph aggregation robust to missing/imprecise coordinates.
+
+Core idea (zero geocoding API, zero centroid-fallback bias):
+  Build a heterogeneous bipartite/multi-partite graph connecting:
+    Stores (Query & Candidate)  <-->  Spatial Anchor Nodes (AOI/Landmark, Road, HouseNum, Town, District)
+  Edge weights use IDF (Inverse Document Frequency) * Node-Type Priority:
+    - Rare AOIs (e.g., "中海国际", "碧海苑", "丰金广场") get high weight.
+    - Generic districts/long arteries (e.g., "福山区", "长江路") get down-weighted automatically.
+  2-hop + damped 4-hop sparse matrix propagation computes structural graph similarity between
+  every (query_store, cand_store) pair in milliseconds, bridging dual-frontage roads via shared AOIs.
+"""
+import re
+from collections import Counter
+from typing import Any, Dict, List, Tuple
+
+import numpy as np
+from scipy import sparse
+
+try:
+    from pypinyin import lazy_pinyin
+    _HAS_PYPINYIN = True
+except Exception:
+    _HAS_PYPINYIN = False
+
+
+def _to_py(s: str) -> str:
+    if not _HAS_PYPINYIN or not s:
+        return ""
+    return "".join(lazy_pinyin(s)).lower()
+
+
+NODE_TYPE_WEIGHT = {
+    "AOI": 2.4,      # Malls, residential compounds, landmarks (strongest spatial anchor)
+    "ROAD_NUM": 2.0, # Road + house number pair (e.g., 蒲湾街#127)
+    "ROAD": 1.2,     # Street / road name
+    "NUM": 0.9,      # Standalone house number
+    "TOWN": 0.8,     # Township / sub-district
+    "DIST": 0.25,    # District (low weight; soft structural prior only)
+}
+
+
+def _clean_aoi_node(val: str) -> str:
+    """Strip leading road/house-number/region prefix and generic trailing suffixes from AOI names."""
+    s = re.sub(r"^.*?(?:大街|大道|路|街)\d*(?:-\d+)?(?:号|#|附\d+号?)?", "", val).strip()
+    s = s or val.strip()
+    s = re.sub(r"^(?:烟台|蓬莱|龙口|栖霞|牟平|福山|莱山|芝罘|高新区|开发区)+", "", s).strip() or s
+    s = re.sub(r"(?:社区|小区|广场|城市广场|商业广场|会所|驻地|镇|街道)$", "", s).strip()
+    return s if len(s) >= 2 else val.strip()
+
+
+def _road_stem(r: str) -> str:
+    """Normalize directional road variant to trunk stem: 振兴中路 -> 振兴路."""
+    m = re.match(r"^([\u4e00-\u9fff]{2,5})[东西南北中](路|街|大道|大街)$", r)
+    if m:
+        return m.group(1) + m.group(2)
+    return ""
+
+
+def _extract_anchor_nodes(parsed: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """Extract typed spatial anchor nodes from a parsed store record."""
+    nodes: List[Tuple[str, str]] = []
+    seen = set()
+
+    def add(ntype: str, val: str):
+        v = (val or "").strip()
+        if not v:
+            return
+        key = (ntype, v)
+        if key not in seen:
+            seen.add(key)
+            nodes.append(key)
+
+    # AOIs & branch landmarks share the AOI namespace with normalized canonical stems
+    for a in parsed.get("aois", []):
+        if len(a) >= 2:
+            add("AOI", _clean_aoi_node(a))
+    for b in parsed.get("branch_locs", []):
+        if len(b) >= 2:
+            add("AOI", _clean_aoi_node(b))
+
+    roads = parsed.get("roads", [])
+    nums = parsed.get("house_nums", [])
+    for r in roads:
+        r_clean = re.sub(r"^.*?(?:省|市|区|县|街道|镇)", "", r).strip() or r
+        add("ROAD", r_clean)
+        stem = _road_stem(r_clean)
+        if stem and stem != r_clean:
+            add("ROAD", stem)
+        for n in nums[:2]:
+            add("ROAD_NUM", f"{r_clean}#{n}")
+    for n in nums:
+        add("NUM", n)
+
+    town = (parsed.get("town") or "").replace("街道", "").replace("镇", "").strip()
+    if len(town) >= 2:
+        add("TOWN", town)
+
+    dist = (parsed.get("dist") or "").strip()
+    if dist:
+        add("DIST", dist)
+
+    return nodes
+
+
+def _canonicalize_graph_nodes(all_store_nodes: List[List[Tuple[str, str]]]) -> List[List[Tuple[str, str]]]:
+    """
+    Merge homophone & substring-contained AOI/ROAD anchor nodes across the graph
+    (e.g., 马各庄 == 马格庄, 力高 ⊂ 力高阳光海岸, 万科 ⊂ 烟台万科).
+    """
+    # 1. Homophone merging via toneless pinyin for AOI & ROAD
+    py_canon: Dict[Tuple[str, str], str] = {}
+    for nodes in all_store_nodes:
+        for ntype, val in nodes:
+            if ntype in ("AOI", "ROAD") and len(val) >= 2:
+                py = _to_py(val)
+                if py and (ntype, py) not in py_canon:
+                    py_canon[(ntype, py)] = val
+
+    # 2. Collect unique AOI stems for substring linking (shorter canonical stem >= 2 chars)
+    aoi_vals = sorted({
+        py_canon.get(("AOI", _to_py(v)), v)
+        for nodes in all_store_nodes
+        for t, v in nodes if t == "AOI" and len(v) >= 2
+    }, key=len)
+
+    # Link longer AOI (e.g., 力高阳光海岸) to shorter AOI stem (e.g., 力高) if contained
+    aoi_parents: Dict[str, List[str]] = {}
+    for long_v in aoi_vals:
+        if len(long_v) <= 2:
+            continue
+        for short_v in aoi_vals:
+            if len(short_v) >= len(long_v):
+                break
+            if len(short_v) >= 2 and short_v in long_v and not short_v.isdigit():
+                aoi_parents.setdefault(long_v, []).append(short_v)
+
+    merged: List[List[Tuple[str, str]]] = []
+    for nodes in all_store_nodes:
+        out: List[Tuple[str, str]] = []
+        seen = set()
+        for ntype, val in nodes:
+            if ntype in ("AOI", "ROAD") and len(val) >= 2:
+                py = _to_py(val)
+                val = py_canon.get((ntype, py), val)
+            if (ntype, val) not in seen:
+                seen.add((ntype, val))
+                out.append((ntype, val))
+            if ntype == "AOI" and val in aoi_parents:
+                for p in aoi_parents[val][:2]:
+                    if ("AOI", p) not in seen:
+                        seen.add(("AOI", p))
+                        out.append(("AOI", p))
+        merged.append(out)
+    return merged
+
+
+class AddressGraph:
+    """Sparse heterogeneous address graph with IDF-weighted 2-hop & 4-hop propagation."""
+
+    def __init__(self, q_parsed: List[Dict[str, Any]], c_parsed: List[Dict[str, Any]]):
+        self.n_q = len(q_parsed)
+        self.n_c = len(c_parsed)
+        self.n_stores = self.n_q + self.n_c
+
+        # 1. Extract & canonicalize anchor nodes (homophone + substring merging)
+        raw_store_nodes: List[List[Tuple[str, str]]] = [
+            _extract_anchor_nodes(p) for p in q_parsed
+        ] + [
+            _extract_anchor_nodes(p) for p in c_parsed
+        ]
+        all_store_nodes = _canonicalize_graph_nodes(raw_store_nodes)
+
+        # 2. Compute document frequency & IDF for each anchor node
+        df = Counter()
+        for nodes in all_store_nodes:
+            for key in nodes:
+                df[key] += 1
+
+        self.anchor_to_idx: Dict[Tuple[str, str], int] = {
+            k: i for i, k in enumerate(df.keys())
+        }
+        self.idx_to_anchor: List[Tuple[str, str]] = list(df.keys())
+        n_anchors = len(self.anchor_to_idx)
+
+        # 3. Build store-to-anchor sparse matrix W (n_stores x n_anchors)
+        rows, cols, vals = [], [], []
+        for si, nodes in enumerate(all_store_nodes):
+            for key in nodes:
+                ntype, _ = key
+                ai = self.anchor_to_idx[key]
+                idf = np.log((self.n_stores + 1.0) / (df[key] + 1.0)) + 1.0
+                w = NODE_TYPE_WEIGHT.get(ntype, 1.0) * idf
+                rows.append(si)
+                cols.append(ai)
+                vals.append(w)
+
+        W = sparse.csr_matrix((vals, (rows, cols)), shape=(self.n_stores, n_anchors), dtype=np.float64)
+
+        # L2-normalize each store row so similarity is bounded in [0, 1]
+        row_norms = np.sqrt(np.asarray(W.power(2).sum(axis=1)).ravel())
+        row_norms[row_norms == 0] = 1.0
+        inv_norms = sparse.diags(1.0 / row_norms)
+        self.W_norm = inv_norms @ W
+
+        # 4. 2-hop store-to-store similarity: S2 = W_norm @ W_norm.T
+        #    (shared AOI/Road/Road+Num/Town with IDF weighting)
+        S2 = (self.W_norm @ self.W_norm.T).tocsr()
+
+        # 5. Damped 4-hop propagation via anchor co-occurrence (bridges dual-frontage roads!)
+        #    Normalize anchor-to-store transitions to prevent hub explosion
+        col_norms = np.sqrt(np.asarray(W.power(2).sum(axis=0)).ravel())
+        col_norms[col_norms == 0] = 1.0
+        A_norm = W @ sparse.diags(1.0 / col_norms)
+        # Anchor-anchor co-occurrence (zero out DIST to prevent district-wide diffusion)
+        non_dist_mask = np.array([0.0 if t == "DIST" else 1.0 for t, _ in self.idx_to_anchor], dtype=np.float64)
+        A_nodist = A_norm @ sparse.diags(non_dist_mask)
+        # 2-hop through non-district anchors -> 4-hop store-store affinity
+        S_nodist = (A_nodist @ A_nodist.T).tocsr()
+        S_nodist.setdiag(0.0)
+        # Row-normalize S_nodist before squaring
+        s_row = np.asarray(S_nodist.sum(axis=1)).ravel()
+        s_row[s_row == 0] = 1.0
+        P = sparse.diags(1.0 / s_row) @ S_nodist
+        S4 = (P @ P).tocsr()
+
+        # Extract Q x C blocks and blend (85% direct 2-hop IDF anchor overlap + 15% 4-hop neighborhood bridge)
+        s2_qc = S2[: self.n_q, self.n_q :].toarray()
+        s4_qc = S4[: self.n_q, self.n_q :].toarray()
+        self.sim_mat = np.clip(0.85 * s2_qc + 0.15 * np.minimum(1.0, s4_qc * 3.0), 0.0, 1.0)
+        self.q_nodes = all_store_nodes[: self.n_q]
+        self.c_nodes = all_store_nodes[self.n_q :]
+        self.df = df
+
+    def get_similarity_matrix(self) -> np.ndarray:
+        return self.sim_mat
+
+    def topk_candidates(self, qi: int, k: int = 10) -> List[int]:
+        row = self.sim_mat[qi]
+        nz = np.where(row > 0.08)[0]
+        if len(nz) == 0:
+            return []
+        order = nz[np.argsort(-row[nz])[:k]]
+        return order.tolist()
+
+    def shared_anchors(self, qi: int, ci: int, max_items: int = 3) -> str:
+        """Return human-readable highest-IDF shared graph anchor nodes."""
+        q_set = set(self.q_nodes[qi])
+        c_set = set(self.c_nodes[ci])
+        common = [k for k in (q_set & c_set) if k[0] != "DIST"]
+        if not common:
+            return ""
+        common.sort(key=lambda k: (-NODE_TYPE_WEIGHT.get(k[0], 1.0), self.df[k]))
+        return ", ".join(f"{t}:{v}" for t, v in common[:max_items])

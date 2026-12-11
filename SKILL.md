@@ -330,6 +330,25 @@ query_id, query_name, city, matched_id, matched_name, rank, similarity, verified
 
 `experiment_cross.py` outputs per-city breakdown with BGE vs BGE+CrossEncoder comparison.
 
+### 5. Structured Store & Address Match (`scripts/match_structured.py`)
+For same-brand / multi-system retail store matching where physical address + AOI landmark is the primary anchor:
+- **3-part store name parsing** (Meituan-style: `Subbrand + Landmark + Sequence`)
+- **Hierarchical Chinese address parsing** (MGeo GeoETA / JD-style: `District / Town / Road / HouseNum / AOI`, with optional `--use-mgeo`)
+- **Configurable YAML Ontology** (`configs/ontology_default.yaml`, `configs/ontology_jiajiayue.yaml`)
+- **Soft district recall** (same-district Top-K ∪ global Top-K) + dual-channel BGE/CrossEncoder + slot-level evidence + **Hungarian 1-to-1 assignment**
+- **Side-by-side comparison Excel** output (`匹配总览`, `匹配明细`, `待复核与未匹配清单`, `候选反向覆盖视图`)
+
+```bash
+HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false python3 scripts/match_structured.py \
+  --query data.xlsx --q-sheet Sheet2 \
+  --candidates data.xlsx --c-sheet Sheet1 \
+  --q-id 门店编码 --q-name 门店名称 --q-name2 "门店名称（高德）" \
+  --q-addr 地址 --q-addr2 "门店地址（高德）" --q-district 所在区县 --q-town 所在乡镇 \
+  --c-id 门店编码-零售系统 --c-name 门店名称-零售系统 --c-addr 街道和房屋号-零售系统 --c-district 城市 \
+  --ontology configs/ontology_jiajiayue.yaml \
+  --output matched_output.xlsx
+```
+
 ## Key Principle
 
 **Configuration over code.** When you encounter a new dataset:
@@ -344,6 +363,12 @@ Do not write new Python code unless the data format is genuinely unsupported.
 
 ## Changelog
 
+- **2026-12-11 (Phase 3 - Active Learning + Conformal Calibration)**: Added `scripts/calibrate_fusion.py` (`export-queue` + `fit` with 5-fold OOF L2 logistic meta-fusion and Split Conformal Prediction threshold $\hat{q}_{1-\alpha}$), integrated via `--calibrator` and `--export-al-queue` in `scripts/match_structured.py`.
+- **2026-12-11 (Phase 2.5 - Pinyin + Canonical Graph + Cascade Reranking)**: Upgraded `parse_entity.py` (prefix cleanup + `pypinyin` homophone tolerance), `address_graph.py` (homophone & substring AOI/road canonical node merging), and `match_structured.py` (`--rerank-mode cascade` default: ~4x faster than full CrossEncoder while preserving gray-zone precision).
+- **2026-12-11 (Phase 2 - Geocoding-Free Address Graph)**: Added `scripts/address_graph.py` and integrated into `scripts/match_structured.py`.
+  Builds a sparse heterogeneous address graph (`Store <-> AOI / Road / Road+Num / Town / District`) with IDF-weighted 2-hop + damped 4-hop propagation (inspired by Amazon EMNLP 2024 & Baidu ERNIE-GeoL), avoiding centroid-fallback bias from geocoding fuzzy addresses.
+- **2026-12-11 (Phase 1)**: Added Phase 1 Structured Entity Matching (`scripts/parse_entity.py`, `scripts/match_structured.py`, `configs/ontology_default.yaml`, `configs/ontology_jiajiayue.yaml`).
+  Supports 3-part store name parsing, hierarchical Chinese address element parsing (with optional MGeo GeoETA), YAML domain ontology, soft district recall, dual-channel BGE+CrossEncoder+slot fusion, Hungarian 1-to-1 assignment, and side-by-side audit Excel export.
 - **2026-04-12**: Added CrossEncoder reranking support.
   Updated `cached_match.py` with `--reranker` and `--topk-rerank` parameters.
   Updated `experiment.py` with `--reranker` for comparison experiments.
