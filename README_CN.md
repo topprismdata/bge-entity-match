@@ -1,4 +1,8 @@
-# BGE 实体匹配
+<p align="center">
+  <img src="https://raw.githubusercontent.com/topprismdata/.github/main/assets/brand/topprism-repo-header.png" alt="TopPrism dual-prism visual" width="100%" />
+</p>
+
+# BGE Entity Match（BGE 实体匹配引擎）
 
 > **语言 / Language:** 中文为主 · [English README](README.md)
 
@@ -8,185 +12,192 @@
 [![HuggingFace BAAI/bge-large-zh-v1.5](https://img.shields.io/badge/%F0%9F%A4%97-bge--large--zh--v1.5-yellow.svg)](https://huggingface.co/BAAI/bge-large-zh-v1.5)
 [![HuggingFace BAAI/bge-reranker-v2-m3](https://img.shields.io/badge/%F0%9F%A4%97-bge--reranker--v2--m3-yellow.svg)](https://huggingface.co/BAAI/bge-reranker-v2-m3)
 
-基于 BGE bi-encoder + CrossEncoder 精排的语义实体匹配 — 可配置、实验驱动、无硬编码。
+**面向企业级商业世界模型的免地理编码（Geocoding-Free）、风险可控实体对齐引擎** — 可配置、无硬编码、实验驱动。
 
-## 概述
+---
 
-使用三阶段流水线匹配数据集间的实体：城市分治 → BGE粗排 → CrossEncoder精排。给定查询数据集（如门店列表）和候选数据集（如企业注册库），为每条查询找到最佳匹配候选。
+## 为什么做这件事？
 
+在快消零售、供应链与商业世界模型构建中，同一家线下门店在品牌商 SFA、零售商主数据和高德/美团 POI 中往往呈现完全不同的表述：
+
+```text
+品牌商 SFA:    烟台家家悦（福山5店）       | 松霞路160号富豪花园
+零售商主数据:  宝宝悦福山富豪店            | 松霞路160号富豪银座2楼
+地图 POI:      家家悦超市(富豪店)          | 福山区松霞路160号
 ```
-查询文本  ──┐                         ┌── CrossEncoder ──▶ 重排 Top-K
-            ├──▶ BGE 编码 ──▶ Top-K ──┘
-候选文本 ───┘
-            ↑
-       城市分治（可选）
+
+更棘手的是中国真实零售网络中普遍存在的**三大长尾难题**：
+1. **静默质心退化（Silent Centroid Fallback）**：乡镇或无门牌地址（如 `大辛店镇驻地`、`南关路`）调用商业地理编码 API 会静默退化到镇政府质心或道路中点，导致同镇不同店距离 0m（假阳性），同店一边精确小区一边镇驻地距离 3km（假阴性）。
+2. **商业体双面临街（Dual-Frontage）**：同一商场/小区四面临街，两系统各写一条合法马路（如 `正阳路477号丰金广场` vs `政府大街609号`），纯道路文本零交集。
+3. **同品牌异名与序号碰撞**：同一集团混用多个子品牌（如 `家家悦 / SPAR / 世伴 / 宝宝悦 / 好惠星`）与序号店名（`蓬莱2店 / 大辛2店`、`水道店 / 水道2店`），普通向量模型极易多对一错配。
+
+因此，**v2.5 坚持免地理编码（Geocoding-Free）路线**，通过 **结构化拆解 + YAML 本体 + 规范地址图 + 级联精排 + 匈牙利一对一 + 共形置信校准** 解决上述难题。
+
+---
+
+## 系统架构（v2.5）
+
+```text
+多源原始表 (Query / Candidate) + YAML 领域本体 (configs/ontology_*.yaml)
+        │
+        ▼
+[1] 结构化拆解 (scripts/parse_entity.py)
+    ├─ 门店名三段式拆分：子品牌 + 地标词 + 分店序号（纯区县序号绑定防同区误伤）
+    └─ 中文地址多级解析：{区县, 乡镇, 净化道路, 门牌号, AOI} + pypinyin 同音容错 (+ 可选 MGeo)
+        │
+        ▼
+[2] 双通道 BGE + 免地理编码规范地址图 (scripts/address_graph.py)
+    ├─ BGE-large-zh-v1.5：纯地址向量 + 地址优先全文本向量（单次加载）
+    └─ 规范地址图（零训练，~0.2s）：同音归并 + AOI 包含归并 + 道路主干归一 + IDF 2-hop/4-hop 传播
+        │
+        ▼
+[3] 软分治多路召回 + 级联精排 + 匈牙利一对一 (scripts/match_structured.py)
+    ├─ 软分治召回：同区县 Top-K ∪ 全局 BGE Top-K ∪ 图 Top-K ∪ 全局 AOI 重合（防跨区标错漏召回）
+    ├─ 级联精排：~80% 高置信直接放行，仅对灰区行做 FP16 CrossEncoder 残差精排（提速 4.4×）
+    └─ 匈牙利全局 1-to-1 分配（含虚拟拒识列，保留 Query 重复编码行）
+        │
+        ▼
+[4] 风险可控放行 & 并排核对导出 (scripts/calibrate_fusion.py)
+    ├─ 主动学习不确定性队列导出 + Split Conformal Prediction 统计放行门控（FMR <= alpha）
+    └─ 4-Sheet 并排对比 Excel（总览 / 并排明细 / 待复核清单 / 候选反向覆盖，含槽位命中证据）
 ```
+
+---
 
 ## 快速开始
 
+### 环境安装
+
 ```bash
-# 简单一次性匹配
-python scripts/match.py \
-  --query stores.csv \
-  --candidates enterprises.xlsx \
-  --q-id code --q-name store_name --q-addr store_addr \
-  --c-id credit_code --c-name company_name --c-addr reg_addr \
-  --city city_name \
-  --topk 50 \
-  --output results.csv
-
-# 缓存匹配 + CrossEncoder 精排
-python scripts/cached_match.py encode \
-  --candidates enterprises.xlsx \
-  --c-id credit_code --c-name company_name --c-addr reg_addr \
-  --cache-dir ./emb_cache
-
-python scripts/cached_match.py match \
-  --query stores.csv \
-  --q-id store_id --q-name store_name --q-addr store_addr \
-  --q-gt credit_code \
-  --candidates enterprises.xlsx \
-  --c-id credit_code --c-name company_name --c-addr reg_addr \
-  --c-city city \
-  --cache-dir ./emb_cache \
-  --topk 50 \
-  --reranker BAAI/bge-reranker-v2-m3 \
-  --output results.csv
-
-# 实验模式（寻找最优配置）
-python scripts/experiment.py \
-  --query stores.csv \
-  --candidates enterprises.xlsx \
-  --id-col code --name-col store_name --addr-col store_addr \
-  --city-col city_name \
-  --gt-id code \
-  --name "匹配实验" \
-  --reranker BAAI/bge-reranker-v2-m3 \
-  --output-dir ./exp_results
-
-# 城市分治 CrossEncoder 对比实验
-python scripts/experiment_cross.py \
-  --query stores.csv \
-  --candidates enterprises.xlsx \
-  --q-id code --q-name store_name --q-addr store_addr \
-  --q-gt credit_code \
-  --c-id credit_code --c-name company_name --c-addr reg_addr \
-  --c-city city \
-  --topk 50 \
-  --max-cities 10 \
-  --output-dir ./exp_results
+pip install torch transformers sentence-transformers pandas numpy scipy openpyxl pyyaml pypinyin
+export HF_HUB_OFFLINE=1
+export TOKENIZERS_PARALLELISM=false
 ```
 
-## 三种模式
-
-### 1. 简单匹配 (`scripts/match.py`)
-一次性匹配，固定配置。
-
-### 2. 缓存匹配 (`scripts/cached_match.py`)
-编码候选一次，多次查询复用缓存嵌入。通过 `--reranker` 支持可选的 CrossEncoder 精排。
-
-相比 `match.py` 的优势：
-- **嵌入缓存**：编码候选一次，后续查询复用
-- **地址提取城市**：自动从查询地址提取城市进行预过滤
-- **信用代码验证**：匹配后自动核对比对结果
-- **CrossEncoder 精排**：可选对 BGE 粗排 Top-K 候选重排序
-
-### 3. 实验模式 (`scripts/experiment.py`)
-系统探索配置空间并衡量准确率。支持 `--reranker` 进行 CrossEncoder 对比实验。
-
-### 4. CrossEncoder 对比 (`scripts/experiment_cross.py`)
-城市分治 A/B 对比：每城市 BGE-only vs BGE+CrossEncoder。输出每城市明细和汇总结果。
-
-### 5. 结构化门店匹配 (`scripts/match_structured.py`) ⭐ 新增
-专为**同品牌/多系统零售门店匹配**（含乡镇模糊地址、商业体双面临街、跨区县标错、同音错字）设计的**免地理编码（Geocoding-Free）**端到端流水线：
-- **三段式门店名拆分 + 中文地址多级要素解析**（`scripts/parse_entity.py`，支持 `pypinyin` 同音容错与可选 `--use-mgeo`）
-- **外置 YAML 领域本体**（`configs/ontology_default.yaml` / `configs/ontology_jiajiayue.yaml`，零代码跨品牌迁移）
-- **免地理编码规范地址图**（`scripts/address_graph.py`，IDF 加权 2-hop/4-hop 稀疏图传播，0.2s 建图）
-- **级联精排 + 匈牙利一对一分配**（`--rerank-mode cascade`，~80% 高置信快速放行，提速 4×，消除多对一冲突）
-- **主动学习 + Split Conformal 置信校准**（`scripts/calibrate_fusion.py`，支持导出待标注队列与统计风险门控）
-- **并排对比 Excel 导出**：4 个工作表（总览 / 匹配明细 / 待复核清单 / 候选反向覆盖），附带可解释槽位命中证据。
+### 1. 结构化门店匹配（推荐 · v2.5）
 
 ```bash
-# 结构化匹配（默认开启 AddressGraph + 级联精排）
-HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false python3 scripts/match_structured.py \
+python3 scripts/match_structured.py \
   --query data.xlsx --q-sheet Sheet2 \
   --candidates data.xlsx --c-sheet Sheet1 \
   --q-id 门店编码 --q-name 门店名称 --q-name2 "门店名称（高德）" \
   --q-addr 地址 --q-addr2 "门店地址（高德）" --q-district 所在区县 --q-town 所在乡镇 \
   --c-id 门店编码-零售系统 --c-name 门店名称-零售系统 --c-addr 街道和房屋号-零售系统 --c-district 城市 \
   --ontology configs/ontology_jiajiayue.yaml \
-  --output matched_output.xlsx
+  --rerank-mode cascade \
+  --output matched_side_by_side.xlsx
 ```
 
-更多架构设计见 [docs/DESIGN.md](docs/DESIGN.md)，开发与 AI Agent 协作规范见 [AGENTS.md](AGENTS.md)，论文与实验手册见 [docs/paper_draft_pathA.md](docs/paper_draft_pathA.md)。
+### 2. 主动学习与 Split Conformal 置信校准
 
-## 核心特性
+```bash
+# 第一步：导出最具信息量的 20 条灰区样本供人工快速标注（1=匹配，0=不匹配）
+python3 scripts/calibrate_fusion.py export-queue \
+  --match-xlsx matched_side_by_side.xlsx --output al_queue.xlsx --n 20
 
-- 可配置列名（无硬编码）
-- 城市分治策略（候选池缩小 10-50 倍）
-- 三阶段流水线：城市分治 → BGE 粗排 → CrossEncoder 精排
-- BGE bi-encoder：`BAAI/bge-large-zh-v1.5`，mean pooling + L2 归一化
-- CrossEncoder 精排：`BAAI/bge-reranker-v2-m3`（可选）
-- MPS/CUDA 自动检测
-- 实验追踪：JSON + Markdown 报告
+# 第二步：在独立随机校准集上拟合元融合权重与 Conformal 放行阈值（FMR <= 0.02）
+python3 scripts/calibrate_fusion.py fit \
+  --labeled calibration_labeled.xlsx --alpha 0.02 --output configs/calibrator.json
 
-## 性能基准
+# 第三步：加载校准器运行推理
+python3 scripts/match_structured.py ... --calibrator configs/calibrator.json
+```
 
-在真实实体匹配任务上测试：3,681 家门店（10 城市）匹配 28 万企业记录。
+### 3. 经典模式（一次性 / 缓存 / 实验对比）
+
+```bash
+# 一次性匹配
+python3 scripts/match.py \
+  --query stores.csv --candidates enterprises.xlsx \
+  --q-id code --q-name store_name --q-addr store_addr \
+  --c-id credit_code --c-name company_name --c-addr reg_addr \
+  --city city_name --topk 50 --output results.csv
+
+# 缓存匹配 + CrossEncoder 精排（适合 10 万+ 静态候选库）
+python3 scripts/cached_match.py encode \
+  --candidates enterprises.xlsx \
+  --c-id credit_code --c-name company_name --c-addr reg_addr --cache-dir ./emb_cache
+
+python3 scripts/cached_match.py match \
+  --query stores.csv --candidates enterprises.xlsx \
+  --q-id store_id --q-name store_name --q-addr store_addr --q-gt credit_code \
+  --c-id credit_code --c-name company_name --c-addr reg_addr --c-city city \
+  --cache-dir ./emb_cache --topk 50 --reranker BAAI/bge-reranker-v2-m3 --output results.csv
+```
+
+---
+
+## 五种运行模式
+
+| 模式 | 入口脚本 | 适用场景 |
+| :--- | :--- | :--- |
+| **1. 结构化门店匹配（v2.5 推荐）** | `scripts/match_structured.py` | 同品牌/多系统零售门店对齐、乡镇模糊地址、双面临街、1-to-1 全局匹配、并排审核表导出 |
+| **2. 主动学习与共形校准** | `scripts/calibrate_fusion.py` | 自动筛选高困惑度样本、拟合元融合权重、计算有限样本 FMR 放行阈值 |
+| **3. 简单匹配** | `scripts/match.py` | 一次性双表语义匹配 |
+| **4. 缓存匹配** | `scripts/cached_match.py` | 候选库庞大（10W+）且需反复查询的场景 |
+| **5. 实验与 A/B 对比模式** | `scripts/experiment.py`, `scripts/experiment_cross.py` | 系统探索 Top-K / 城市分治 / CrossEncoder 增益 |
+
+---
+
+## 仓库目录结构
+
+```text
+bge-entity-match/
+├── README.md                        # 英文主文档
+├── README_CN.md                     # 中文文档（本文件）
+├── AGENTS.md                        # 项目级 AI Agent 与研发规范手册
+├── SKILL.md                         # Agent Skill 说明与变更日志
+├── configs/
+│   ├── ontology_default.yaml        # 通用零售本体默认配置
+│   ├── ontology_jiajiayue.yaml      # 家家悦/烟台领域本体配置示例
+│   └── calibrator_jiajiayue.json    # 共形校准器输出示例
+├── docs/
+│   ├── DESIGN.md                    # v2.5 免地理编码架构设计文档与统计红线
+│   └── paper_draft_pathA.md         # 顶会论文草稿蓝图与多城市实验执行手册
+└── scripts/
+    ├── parse_entity.py              # 三段式门店名 + 中文地址要素解析（含拼音同音与可选 MGeo）
+    ├── address_graph.py             # 免地理编码规范地址图（IDF 2-hop/4-hop 稀疏传播）
+    ├── match_structured.py          # v2.5 端到端结构化匹配与并排对比 Excel 导出
+    ├── calibrate_fusion.py          # 主动学习队列导出 & Split Conformal 校准器
+    ├── match.py                     # 经典一次性匹配
+    ├── cached_match.py              # 候选向量缓存匹配
+    ├── experiment.py                # 配置空间实验脚本
+    └── experiment_cross.py          # 分城市 BGE vs CrossEncoder 对比脚本
+```
+
+---
+
+## 性能基准与实测演进
+
+### 基准 1：跨行业门店—企业注册库对齐（3,681 门店 × 281K 企业）
 
 | 方法 | Top-1 | Top-3 | Top-10 |
-|------|-------|-------|--------|
+| :--- | :---: | :---: | :---: |
 | BGE only（无城市过滤） | 3.9% | — | — |
-| 城市分治 + BGE（269城市） | 68.9% | 81.4% | 89.3% |
-| 城市分治 + BGE（Top-10城市） | 60.1% | 71.1% | 80.4% |
-| **城市分治 + BGE + CrossEncoder**（Top-10城市） | **73.9%** | **81.9%** | **86.6%** |
+| 城市分治 + BGE（269 城市） | 68.9% | 81.4% | 89.3% |
+| 城市分治 + BGE（Top-10 城市） | 60.1% | 71.1% | 80.4% |
+| **城市分治 + BGE + CrossEncoder（Top-10 城市）** | **73.9%** | **81.9%** | **86.6%** |
 
-**CrossEncoder 提升**：Top-10 城市 Top-1 提升 +13.9pp。在 BGE 单独表现差的城市效果最显著（如成都 +31pp，上海 +21pp，苏州 +18pp）。
+> 在 Top-10 城市子集上，CrossEncoder 精排平均带来 **+13.9pp** Top-1 提升（成都 +30.9pp、上海 +21.1pp、苏州 +17.5pp）。
 
-### 每城市明细（Top-10 城市）
+### 基准 2：同品牌跨系统零售门店对齐演进（烟台 122 × 231，零硬编码）
 
-| 城市 | 候选数 | 门店数 | BGE Top-1 | +CE Top-1 | Δ |
-|------|--------|--------|-----------|-----------|---|
-| 成都 | 4,402 | 462 | 36.8% | 67.7% | +30.9pp |
-| 上海 | 5,165 | 427 | 45.9% | 67.0% | +21.1pp |
-| 苏州 | 3,559 | 268 | 44.0% | 61.6% | +17.5pp |
-| 广州 | 5,046 | 448 | 76.6% | 80.8% | +4.2pp |
-| 杭州 | 2,630 | 374 | 63.9% | 80.2% | +16.3pp |
-| 深圳 | 9,492 | 374 | 73.0% | 80.2% | +7.2pp |
-| 西安 | 3,442 | 419 | 61.1% | 74.2% | +13.1pp |
-| 东莞 | 3,205 | 283 | 69.3% | 82.3% | +13.1pp |
-| 北京 | 2,924 | 353 | 71.7% | 75.1% | +3.4pp |
-| 武汉 | 2,847 | 273 | 61.2% | 68.1% | +7.0pp |
+| 演进阶段 | 端到端耗时 | CrossEncoder 计算量 | 高置信自动放行 | 待人工复核 | 真未匹配精准拦截 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Phase 1（结构化+本体+全量 CE） | 160.6s | 1,403 对 | 84 / 122 (68.9%) | 34 | 4 / 4 |
+| Phase 2（+ 规范地址图，关 CE） | 40.0s | 0 对 | 96 / 122 (78.7%) | 22 | 4 / 4 |
+| **Phase 2.5（+ 拼音/AOI归并 + 级联精排）** | **36.6s（提速 4.4×）** | **120 对（仅 20 灰区行）** | **104 / 122 (85.2%)** | **14（复核减 59%）** | **4 / 4（100%）** |
 
-**关键发现**：CrossEncoder 在 BGE Top-1 准确率低的城市效果最好。大城市的同类型企业名称混淆度高，精排收益最大。
-
-## 环境要求
-
-- Python 3.11+
-- `pip install torch transformers pandas numpy scipy openpyxl pyyaml pypinyin sentence-transformers`
-- `HF_HUB_OFFLINE=1`（防止 HuggingFace 网络超时）
+---
 
 ## 设备与部署说明
 
-**当前设计针对 MacBook MPS（Apple Silicon）。** BGE 设备自动检测 `cuda → mps → cpu`，但部分 MPS 专用优化是硬编码的：
+- 自动检测 `cuda → mps → cpu`；`match_structured.py` 在 MPS / CUDA 上已默认开启 CrossEncoder **FP16** 加速与单次模型加载。
+- 若迁移旧版 `match.py` / `cached_match.py` 至 CUDA 服务器，可将 `encode_texts()` 的 `batch_size=32` 调大至 `64+`，并将 `torch.mps.empty_cache()` 替换为 `torch.cuda.empty_cache()`。
 
-| 项目 | MPS（当前） | CUDA（需手动修改） |
-|------|-----------|------------------|
-| BGE 编码 batch_size | 32（`match.py`、`cached_match.py`） | 64+，以更好利用 GPU |
-| CrossEncoder batch_size | 1（逐条顺序处理） | 可批量处理多条查询 |
-| 内存清理 | 编码后调用 `torch.mps.empty_cache()` | 改为 `torch.cuda.empty_cache()` |
-| CrossEncoder 速度 | ~67 pairs/s（MPS） | ~500+ pairs/s（A100） |
-| 10城市 CrossEncoder 总耗时 | ~22 分钟 | ~3-5 分钟（预估） |
+## 延伸阅读与参考文献
 
-**部署到 CUDA 服务器：**
-1. 将 `encode_texts()` 调用中的 `batch_size=32` 改为 `batch_size=64`（或更高），涉及 `match.py` 和 `cached_match.py`
-2. 将 `cached_match.py` 中的 `torch.mps.empty_cache()` 替换为 `torch.cuda.empty_cache()`
-3. 同步 HuggingFace 模型缓存：`rsync -av ~/.cache/huggingface/hub/models--BAAI--bge-large-zh-v1.5/ server:~/.cache/huggingface/hub/models--BAAI--bge-large-zh-v1.5/` 和 `rsync -av ~/.cache/huggingface/hub/models--BAAI--bge-reranker-v2-m3/ server:~/.cache/huggingface/hub/models--BAAI--bge-reranker-v2-m3/`
-4. `sentence_transformers.CrossEncoder` 自动检测 CUDA，无需修改
-
-## 参考文献
-
-- BGE bi-encoder：[HuggingFace: BAAI/bge-large-zh-v1.5](https://huggingface.co/BAAI/bge-large-zh-v1.5)
-- CrossEncoder 精排：[HuggingFace: BAAI/bge-reranker-v2-m3](https://huggingface.co/BAAI/bge-reranker-v2-m3)
-- 城市分治策略：相比暴力搜索，Top-1 准确率提升 10-22 倍
-- CrossEncoder 仅在城市分治后有效：全国数据（28 万候选）上 CrossEncoder 几乎无提升，因为正确答案已在 BGE Top-50 中
+- 架构设计与统计红线：[docs/DESIGN.md](docs/DESIGN.md)
+- AI Agent 协作手册：[AGENTS.md](AGENTS.md)
+- 论文草稿与大规模实验协议：[docs/paper_draft_pathA.md](docs/paper_draft_pathA.md)
+- 核心参考模型与论文：`BAAI/bge-large-zh-v1.5`、`BAAI/bge-reranker-v2-m3`、阿里 `MGeo (GeoETA)`、百度 `ERNIE-GeoL (KDD 2022)`、`StructAM (ACL 2024)`、Amazon `Address Graph (SIGSPATIAL/EMNLP 2024)`、`ALER (PVLDB 2025)`、Split Conformal Prediction。
