@@ -2,9 +2,9 @@
   <img src="https://raw.githubusercontent.com/topprismdata/.github/main/assets/brand/topprism-repo-header.png" alt="TopPrism dual-prism visual" width="100%" />
 </p>
 
-# BGE Entity Match（BGE 实体匹配引擎）
+# TopoER（空间拓扑实体对齐引擎）
 
-> **语言 / Language:** 中文为主 · [English README](README.md)
+> **语言 / Language:** 中文为主 · [English README](README.md) · *原名 `bge-entity-match`*
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0%2B-EE4C2C.svg)](https://pytorch.org/)
@@ -149,7 +149,7 @@ python3 scripts/cached_match.py match \
 ## 仓库目录结构
 
 ```text
-bge-entity-match/
+topo-er/
 ├── README.md                        # 英文主文档
 ├── README_CN.md                     # 中文文档（本文件）
 ├── AGENTS.md                        # 项目级 AI Agent 与研发规范手册

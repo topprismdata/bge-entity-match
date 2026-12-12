@@ -1,6 +1,6 @@
-# AGENTS.md — bge-entity-match 开发与协作手册
+# AGENTS.md — TopoER (topprismdata/topo-er) 开发与协作手册
 
-本文件为 `topprismdata/bge-entity-match` 仓库的项目级记忆与工程约束，所有承接本仓库开发、实验与数据匹配任务的 AI Agent 与研究者必须遵守。
+本文件为 `topprismdata/topo-er`（原 `bge-entity-match`）仓库的项目级记忆与工程约束，所有承接本仓库开发、实验与数据匹配任务的 AI Agent 与研究者必须遵守。
 
 ---
 

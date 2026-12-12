@@ -1,4 +1,4 @@
-# Beyond Fragile Geocoding: Risk-Controlled Retail Entity Resolution for Imprecise Chinese Addresses via Canonical Address Graphs
+# TopoER: Beyond Fragile Geocoding — Risk-Controlled Retail Entity Resolution for Imprecise Chinese Addresses via Canonical Spatial Topology Graphs
 
 > **Draft Version:** v2.0 (Post-5-Round Rigorous Self-Review — Target: KDD Applied Data Science / PVLDB Industrial / ACM SIGSPATIAL Industry)
 > **Transparency Note:** All pilot metrics on Benchmark A (3,681 × 281K) and Benchmark B (122 × 231, audited ground truth) are real measured results reproduced by this repository. Multi-city scale-up entries marked `[TBD]` correspond to the student evaluation protocol in `docs/paper_draft_pathA.md`.
@@ -9,7 +9,7 @@
 
 Cross-system retail store and Point-of-Interest (POI) entity resolution (ER) is a foundational prerequisite for fast-moving consumer goods (FMCG) supply chains, omnichannel retail analytics, and enterprise world modeling. Existing geospatial ER pipelines predominantly rely on external geocoding APIs to project textual addresses into latitude–longitude coordinates for spatial blocking and distance-based matching. However, through a systematic audit of real-world Chinese retail networks spanning metropolitan districts and lower-tier counties/townships, we uncover three pervasive failure modes that severely undermine coordinate-centric pipelines: **(1) silent centroid fallback**, where imprecise township or road-only addresses collapse onto administrative centroids, causing both false spatial collisions and false rejections; **(2) dual-frontage commercial parcels**, where two enterprise systems record valid yet disjoint road names on opposite sides of the same mall or residential compound; and **(3) same-brand alias and sequence collisions**, where heterogeneous sub-brands and numbered branch names confound general-purpose text encoders.
 
-To address these challenges without external geocoding noise or API overhead, we present **CanonicalGraph-ER**, a geocoding-free, risk-controlled retail entity resolution framework built around four synergistic mechanisms: (i) ontology-guided structured decomposition of store names and Chinese addresses with toneless pinyin homophone tolerance; (ii) a **training-free Canonical Address Graph** that unifies homophone, substring-contained AOI, and directional-road anchor variants via IDF-weighted 2-hop and damped 4-hop sparse propagation in $O(\text{nnz}(W))$ time; (iii) **cascaded CrossEncoder reranking** paired with **global 1-to-1 Hungarian assignment**, accelerating neural reranking by **4.4×** while eliminating many-to-one collisions; and (iv) **Split Conformal Prediction** over an independent random calibration set to provide distribution-free finite-sample guarantees on the false positive rate among non-matches ($\text{FPR} \le \alpha$) for automated acceptance. In real-world pilot validation on Chinese retail data (122 × 231), **CanonicalGraph-ER** achieves **99.57% F1** (99.15% precision, 100.0% recall, 0.0% auto-accept error), raises high-confidence auto-acceptance from 68.9% to **85.2%**, and reduces manual audit workload by **59%** in 36.6 seconds on commodity hardware.
+To address these challenges without external geocoding noise or API overhead, we present **TopoER**, a geocoding-free, risk-controlled retail entity resolution framework built around four synergistic mechanisms: (i) ontology-guided structured decomposition of store names and Chinese addresses with toneless pinyin homophone tolerance; (ii) a **training-free Canonical Address Graph** that unifies homophone, substring-contained AOI, and directional-road anchor variants via IDF-weighted 2-hop and damped 4-hop sparse propagation in $O(\text{nnz}(W))$ time; (iii) **cascaded CrossEncoder reranking** paired with **global 1-to-1 Hungarian assignment**, accelerating neural reranking by **4.4×** while eliminating many-to-one collisions; and (iv) **Split Conformal Prediction** over an independent random calibration set to provide distribution-free finite-sample guarantees on the false positive rate among non-matches ($\text{FPR} \le \alpha$) for automated acceptance. In real-world pilot validation on Chinese retail data (122 × 231), **TopoER** achieves **99.57% F1** (99.15% precision, 100.0% recall, 0.0% auto-accept error), raises high-confidence auto-acceptance from 68.9% to **85.2%**, and reduces manual audit workload by **59%** in 36.6 seconds on commodity hardware.
 
 ---
 
@@ -58,7 +58,7 @@ Prior studies warn that post-hoc LLM self-explanations in ER are not reliably ca
 | StructAM [LREC-COLING 2024] | ✓ | ✗ (trains GraphSAGE) | ✓ | ✗ | ✗ |
 | Amazon Address Graph [2024] | ✓ | ✗ (delivery logs) | ✓ | ✗ | ✗ |
 | ALER [PVLDB 2025] | ✓ | Partial (AL loop) | ✗ | ✗ | ✗ |
-| **CanonicalGraph-ER (Ours)** | **✓** | **✓** | **✓** | **✓** | **✓ (Split Conformal)** |
+| **TopoER (Ours)** | **✓** | **✓** | **✓** | **✓** | **✓ (Split Conformal)** |
 
 ---
 
@@ -135,7 +135,7 @@ $$s_{\text{final}}(q, c) = \min\!\Big(1,\; 0.85\, s_{\text{fast}}(q, c) + 0.15\,
 Finally, for the $n'_Q$ unique query IDs, we construct an $n'_Q \times (n_C + n'_Q)$ matrix $M$ with $s_{\text{final}}(q, c)$ in the left $n_C$ columns and $+\tau_{\text{unmatch}}$ in the right $n'_Q$ virtual rejection columns, solving $\arg\min \text{Hungarian}(-M)$ in $O(n'^3_Q)$ (negligible for city/regional partitions) to obtain a globally conflict-free 1-to-1 assignment.
 
 ```text
-Algorithm 1: CanonicalGraph-ER End-to-End Pipeline
+Algorithm 1: TopoER End-to-End Pipeline
 Input:  Query table Q, Candidate table C, YAML ontology O, risk level alpha (optional)
 Output: 1-to-1 assignment pi, Auto-accepted set Q_auto, Review set Q_rev, Slot evidence E
 1:  Deduplicate C by canonical ID; identify exact duplicate IDs in Q (unique count n'_Q)
@@ -183,7 +183,7 @@ The heuristic weights in Section 4.3 serve only for **zero-shot cold start**. Wh
 | City Pre-filter + BGE (Top-10 cities) | 60.1% | 71.1% | 80.4% |
 | **City Pre-filter + BGE + CrossEncoder (Top-10 cities)** | **73.9%** | **81.9%** | **86.6%** |
 
-While Benchmark A confirms that city pre-filtering and CrossEncoder reranking yield +13.9pp Top-1 gains on cross-industry registry matching, same-brand multi-system retail matching (Benchmark B) exposes the harder dual-frontage, cross-district, and sequence-collision failure modes addressed by **CanonicalGraph-ER**.
+While Benchmark A confirms that city pre-filtering and CrossEncoder reranking yield +13.9pp Top-1 gains on cross-industry registry matching, same-brand multi-system retail matching (Benchmark B) exposes the harder dual-frontage, cross-district, and sequence-collision failure modes addressed by **TopoER**.
 
 #### Table 2: Evolution & Audited Accuracy on Yantai Same-Brand Retail Matching (122 × 231, Zero Hardcoding)
 | Pipeline Stage | Latency | CE Pairs | High-Conf Auto-Pass | Review Queue | Audited P / R / F1 | Auto-Accept Error |
@@ -192,7 +192,7 @@ While Benchmark A confirms that city pre-filtering and CrossEncoder reranking yi
 | Phase 2: + Canonical Address Graph (CE off) | 40.0s | 0 | 96 / 122 (78.7%) | 22 | — | — |
 | **Phase 2.5: + Pinyin/AOI Merge + Cascade CE** | **36.6s (4.4×)** | **120 (20 queries)** | **104 / 122 (85.2%)** | **14 (-59%)** | **99.15% / 100.0% / 99.57%** | **0.00% (0 / 104)** |
 
-*Note on the sole disagreement (`Row 74`):* Query *"Longkou Yugang Rd Store"* carries conflicting metadata across sources (SFA name `渔港路店` vs. Amap POI name `龙口三店` at `振兴中路26号`). **CanonicalGraph-ER** assigns it to `1242 龙口3店 (振兴路52号)` and **correctly flags it as `Gray-Zone Review`** rather than auto-accepting it, preserving **0.00% error** across all 104 auto-accepted stores.
+*Note on the sole disagreement (`Row 74`):* Query *"Longkou Yugang Rd Store"* carries conflicting metadata across sources (SFA name `渔港路店` vs. Amap POI name `龙口三店` at `振兴中路26号`). **TopoER** assigns it to `1242 龙口3店 (振兴路52号)` and **correctly flags it as `Gray-Zone Review`** rather than auto-accepting it, preserving **0.00% error** across all 104 auto-accepted stores.
 
 #### Table 3: Multi-City Baseline Comparison (`[TBD]` — Student Evaluation Template)
 | Method | Urban F1 | Rural/Township F1 | Dual-Frontage Recall | 1-to-1 Conflict Rate | Latency (s / 1K) |
@@ -202,7 +202,7 @@ While Benchmark A confirms that city pre-filtering and CrossEncoder reranking yi
 | Amap/Baidu Geocoding + Distance Gate | `[TBD]` | `[TBD]` | `[TBD]` | `[TBD]` | `[TBD]` |
 | MGeo / StructAM [LREC-COLING 2024] | `[TBD]` | `[TBD]` | `[TBD]` | `[TBD]` | `[TBD]` |
 | LLM Zero-Shot (Qwen-Max / GPT-4o) | `[TBD]` | `[TBD]` | `[TBD]` | `[TBD]` | `[TBD]` |
-| **CanonicalGraph-ER (Ours)** | **`[TBD]`** | **`[TBD]`** | **`[TBD]`** | **0.0%** | **`[TBD]`** |
+| **TopoER (Ours)** | **`[TBD]`** | **`[TBD]`** | **`[TBD]`** | **0.0%** | **`[TBD]`** |
 
 ### 5.3 Qualitative Case Study
 - **Cross-District Mislabeled Store (`Row 47`):** Query *"Jiajiayue Shiban (Haiyue Rd)"* in Laishan District (`中海国际社区`) vs. Candidate *"Shiban Yantai Laishan Zhonghai Guoji"* mislabeled as Zhifu District (`荆山路10-4-122号`). Hard district filtering fails; our Canonical Address Graph scores `0.3090` via shared AOI `中海国际` and recovers the exact match.
@@ -221,7 +221,7 @@ While Benchmark A confirms that city pre-filtering and CrossEncoder reranking yi
 
 ## 7. Conclusion
 
-We presented **CanonicalGraph-ER**, a geocoding-free, risk-controlled entity resolution framework for imprecise Chinese retail addresses. By replacing fragile external geocoding with ontology-guided structured decomposition, a training-free Canonical Address Graph, cascaded CrossEncoder reranking, global 1-to-1 Hungarian assignment, and Split Conformal risk calibration, our system achieves 99.57% F1 and 0.00% auto-accept error in pilot validation while cutting reranking cost by 4.4× and manual review workload by 59%.
+We presented **TopoER**, a geocoding-free, risk-controlled entity resolution framework for imprecise Chinese retail addresses. By replacing fragile external geocoding with ontology-guided structured decomposition, a training-free Canonical Address Graph, cascaded CrossEncoder reranking, global 1-to-1 Hungarian assignment, and Split Conformal risk calibration, our system achieves 99.57% F1 and 0.00% auto-accept error in pilot validation while cutting reranking cost by 4.4× and manual review workload by 59%.
 
 ---
 

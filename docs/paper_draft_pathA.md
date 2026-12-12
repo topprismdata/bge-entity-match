@@ -1,7 +1,7 @@
 # 论文草稿蓝图（Path A · 工业应用顶会方向）
 
 > **目标投稿会议**：KDD Applied Data Science (ADS) Track / PVLDB Industrial Track / ACM SIGSPATIAL Industry Track
-> **代码底座**：`bge-entity-match`（含 `parse_entity.py`, `address_graph.py`, `match_structured.py`, `calibrate_fusion.py`）
+> **代码底座**：`TopoER` (`topprismdata/topo-er`，原 `bge-entity-match`)
 > **状态**：初稿框架与学生实验执行手册（待学生补齐多城市大规模实验数据后定稿）
 
 ---

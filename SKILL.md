@@ -17,9 +17,9 @@ allowed-tools:
   - Glob
 ---
 
-# BGE Entity Match
+# TopoER (formerly BGE Entity Match)
 
-Semantic entity matching using BGE bi-encoder + CrossEncoder reranker — configurable, experiment-driven, no hardcoding.
+Geocoding-free, risk-controlled topological entity resolution — structured parsing, canonical address graph, offline OSM 3-layer spatial topology, Qualitative Spatial Reasoning (QSR), cascaded CrossEncoder reranking, Hungarian 1-to-1 assignment, and Split Conformal Prediction.
 
 ## Core Idea
 

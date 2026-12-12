@@ -1,4 +1,4 @@
-# BGE Entity Match — 架构设计文档 (DESIGN.md)
+# TopoER — 架构设计文档 (DESIGN.md)
 
 > **状态**：已定稿（v2.5 · Geocoding-Free Structured ER）
 > **适用范围**：多源企业/零售门店实体对齐（品牌商 SFA、零售主数据、高德/美团 POI、工商注册库）

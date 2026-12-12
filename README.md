@@ -2,11 +2,11 @@
   <img src="https://raw.githubusercontent.com/topprismdata/.github/main/assets/brand/topprism-repo-header.png" alt="TopPrism dual-prism visual" width="100%" />
 </p>
 
-# BGE Entity Match
+# TopoER
 
-> **Language / 语言:** English primary · [中文 README](README_CN.md)
+> **Language / 语言:** English primary · [中文 README](README_CN.md) · *Formerly `bge-entity-match`*
 
-**A geocoding-free, risk-controlled business entity resolution engine for building canonical enterprise world models from noisy records.**
+**TopoER (Topological Entity Resolution)** — a geocoding-free, risk-controlled business entity resolution engine for building canonical enterprise world models from noisy records.
 
 `WORLD MODEL` · `REAL-DATA VALIDATED` · `GEOCODING-FREE` · `OPERATIONAL DATA` · `APACHE-2.0`
 
@@ -209,7 +209,7 @@ python3 scripts/cached_match.py match --query stores.csv --candidates enterprise
 ## Repository structure
 
 ```text
-bge-entity-match/
+topo-er/
 ├── README.md                        # English overview (this file)
 ├── README_CN.md                     # Chinese overview
 ├── AGENTS.md                        # Developer & AI agent guardrails
@@ -250,7 +250,7 @@ bge-entity-match/
 ```text
 CRM / SFA / POS / Map POI / Registry data
                   ↓
-          BGE Entity Match
+          TopoER (topprismdata/topo-er)
                   ↓
       Canonical entity identity (1-to-1 + SLA)
                   ↓

@@ -1,7 +1,7 @@
 cff-version: 1.2.0
-message: "If you use this software or research, please cite this repository."
+message: "If you use this software or research, please cite TopoER."
 type: software
-title: "BGE Entity Match"
+title: "TopoER: Geocoding-Free, Risk-Controlled Topological Entity Resolution"
 authors:
   - name: "TopPrism Data"
-repository-code: https://github.com/topprismdata/bge-entity-match
+repository-code: https://github.com/topprismdata/topo-er
