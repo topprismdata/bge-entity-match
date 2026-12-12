@@ -63,8 +63,9 @@ Raw Tables (Query Q, Candidate C) + YAML Domain Ontology (configs/ontology_*.yam
 | 模块文件 | 职责 | 关键设计点 |
 | :--- | :--- | :--- |
 | `configs/ontology_*.yaml` | 领域本体配置 | 外置子品牌同义、区划更名、道路别名、错字与权重，零代码迁移 |
+| `scripts/build_osm_topology.py` | 离线 OSM 拓扑先验抽取 | 从 `.osm.pbf` 抽取精确路口 `Road↔Road` 与临街 `AOI↔Road` 边，完全免疫 GCJ-02 偏移 |
 | `scripts/parse_entity.py` | 门店名与地址结构化解析 | 三段式拆分、道路前缀净化、AOI 抽取、`pypinyin` 同音容错、槽位可解释证据 |
-| `scripts/address_graph.py` | 免地理编码规范地址图 | 同音+包含归并、道路方向主干归一、IDF 稀疏矩阵 2-hop/4-hop 传播 |
+| `scripts/address_graph.py` | 免地理编码规范地址图 | 同音+包含归并、道路方向主干归一、IDF 稀疏矩阵 2-hop/4-hop 传播 + 可选度衰减 OSM 拓扑注入 |
 | `scripts/match_structured.py` | 端到端结构化匹配主引擎 | 软分治召回、级联精排、匈牙利 1-to-1、并排对比 Excel 导出 |
 | `scripts/calibrate_fusion.py` | 主动学习与共形置信校准 | 不确定性采样、5-fold OOF L2 逻辑回归、有限样本 Conformal 校验 |
 

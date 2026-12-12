@@ -137,9 +137,15 @@ export HF_HUB_OFFLINE=1
 export TOKENIZERS_PARALLELISM=false
 ```
 
-### 1. Structured Retail Store Match (Recommended v2.5)
+### 1. Structured Retail Store Match (Recommended v2.5 + Optional OSM Topology Prior)
 
 ```bash
+# (Optional) Extract offline OSM road-intersection & AOI-bordering topology (100% GCJ-02 offset immune)
+python3 scripts/build_osm_topology.py \
+  --pbf shandong-latest.osm.pbf \
+  --bbox 119.55,36.25,121.95,38.40 \
+  --output configs/osm_yantai_topology.json
+
 python3 scripts/match_structured.py \
   --query data.xlsx --q-sheet Sheet2 \
   --candidates data.xlsx --c-sheet Sheet1 \
@@ -147,6 +153,7 @@ python3 scripts/match_structured.py \
   --q-addr 地址 --q-addr2 "门店地址（高德）" --q-district 所在区县 --q-town 所在乡镇 \
   --c-id 门店编码-零售系统 --c-name 门店名称-零售系统 --c-addr 街道和房屋号-零售系统 --c-district 城市 \
   --ontology configs/ontology_jiajiayue.yaml \
+  --osm-topology configs/osm_yantai_topology.json \
   --rerank-mode cascade \
   --output matched_side_by_side.xlsx
 ```
@@ -210,11 +217,14 @@ bge-entity-match/
 ├── configs/
 │   ├── ontology_default.yaml        # Generic retail ontology template
 │   ├── ontology_jiajiayue.yaml      # Example brand/region ontology (zero-code adaptation)
+│   ├── osm_yantai_topology.json     # Offline Yantai OSM road-intersection & AOI-road topology prior
 │   └── calibrator_jiajiayue.json    # Example Conformal calibrator output
 ├── docs/
 │   ├── DESIGN.md                    # v2.5 geocoding-free architecture & statistical red lines
 │   └── paper_draft_pathA.md         # Industrial research paper blueprint & evaluation protocol
+│   └── paper_v1_draft.md            # Full v2.0 research paper draft (5-round audited)
 └── scripts/
+    ├── build_osm_topology.py        # Offline OSM (.osm.pbf) road & AOI spatial topology extractor
     ├── parse_entity.py              # 3-part store name & hierarchical Chinese address parser (+ optional MGeo)
     ├── address_graph.py             # Training-free canonical address graph (IDF 2-hop / 4-hop)
     ├── match_structured.py          # v2.5 end-to-end structured matching & side-by-side Excel exporter

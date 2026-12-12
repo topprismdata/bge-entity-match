@@ -74,9 +74,15 @@ export HF_HUB_OFFLINE=1
 export TOKENIZERS_PARALLELISM=false
 ```
 
-### 1. 结构化门店匹配（推荐 · v2.5）
+### 1. 结构化门店匹配（推荐 · v2.5 + 可选 OSM 物理拓扑先验）
 
 ```bash
+# （可选）从开源 Geofabrik .osm.pbf 离线抽取城市路网交叉口与 AOI 临街拓扑（免疫 GCJ-02 坐标偏移）
+python3 scripts/build_osm_topology.py \
+  --pbf shandong-latest.osm.pbf \
+  --bbox 119.55,36.25,121.95,38.40 \
+  --output configs/osm_yantai_topology.json
+
 python3 scripts/match_structured.py \
   --query data.xlsx --q-sheet Sheet2 \
   --candidates data.xlsx --c-sheet Sheet1 \
@@ -84,6 +90,7 @@ python3 scripts/match_structured.py \
   --q-addr 地址 --q-addr2 "门店地址（高德）" --q-district 所在区县 --q-town 所在乡镇 \
   --c-id 门店编码-零售系统 --c-name 门店名称-零售系统 --c-addr 街道和房屋号-零售系统 --c-district 城市 \
   --ontology configs/ontology_jiajiayue.yaml \
+  --osm-topology configs/osm_yantai_topology.json \
   --rerank-mode cascade \
   --output matched_side_by_side.xlsx
 ```
@@ -150,11 +157,14 @@ bge-entity-match/
 ├── configs/
 │   ├── ontology_default.yaml        # 通用零售本体默认配置
 │   ├── ontology_jiajiayue.yaml      # 家家悦/烟台领域本体配置示例
+│   ├── osm_yantai_topology.json     # 烟台市离线 OSM 路网交叉与 AOI 临街拓扑先验（671 KB）
 │   └── calibrator_jiajiayue.json    # 共形校准器输出示例
 ├── docs/
 │   ├── DESIGN.md                    # v2.5 免地理编码架构设计文档与统计红线
-│   └── paper_draft_pathA.md         # 顶会论文草稿蓝图与多城市实验执行手册
+│   ├── paper_draft_pathA.md         # 顶会论文大纲与多城市实验执行手册
+│   └── paper_v1_draft.md            # 完整英文论文初稿（5轮自检修订版 v2.0）
 └── scripts/
+    ├── build_osm_topology.py        # 离线 OSM (.osm.pbf) 路网交叉与 AOI 临街拓扑抽取器
     ├── parse_entity.py              # 三段式门店名 + 中文地址要素解析（含拼音同音与可选 MGeo）
     ├── address_graph.py             # 免地理编码规范地址图（IDF 2-hop/4-hop 稀疏传播）
     ├── match_structured.py          # v2.5 端到端结构化匹配与并排对比 Excel 导出

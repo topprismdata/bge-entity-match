@@ -270,10 +270,12 @@ def run_pipeline(args):
     graph_sim = np.zeros((n_q, n_c), dtype=np.float64)
     if not args.no_graph:
         t_g = time.time()
-        addr_graph = AddressGraph(q_parsed, c_parsed)
+        addr_graph = AddressGraph(q_parsed, c_parsed, osm_topology_path=args.osm_topology)
         graph_sim = addr_graph.get_similarity_matrix()
+        osm_hits = len(addr_graph.osm_evidence) if args.osm_topology else 0
         print(
-            f"[2.5/5] Built AddressGraph ({len(addr_graph.anchor_to_idx)} anchor nodes) in {time.time() - t_g:.2f}s",
+            f"[2.5/5] Built AddressGraph ({len(addr_graph.anchor_to_idx)} anchor nodes, "
+            f"OSM bridged pairs={osm_hits}) in {time.time() - t_g:.2f}s",
             file=sys.stderr,
         )
 
@@ -511,6 +513,9 @@ def run_pipeline(args):
             sl = float(slot_mat[qi, ci])
             same_d = (qp["dist"] == cp["dist"]) or (not qp["dist"]) or (not cp["dist"])
             ev = ev_map.get((qi, ci), "")
+            if addr_graph is not None and (qi, ci) in addr_graph.osm_evidence:
+                osm_ev = addr_graph.osm_evidence[(qi, ci)]
+                ev = f"{ev} | ✓{osm_ev}" if ev else f"✓{osm_ev}"
             note_parts = []
             if is_q_dup[qi]:
                 note_parts.append("[Query重复编码行]")
@@ -712,6 +717,7 @@ def main():
                     help="CrossEncoder mode: cascade (default, fast+accurate), full, or off")
     ap.add_argument("--no-reranker", action="store_true", help="Alias for --rerank-mode off")
     ap.add_argument("--no-graph", action="store_true", help="Disable geocoding-free AddressGraph")
+    ap.add_argument("--osm-topology", default=None, help="Optional OSM topology JSON (from build_osm_topology.py)")
     ap.add_argument("--use-mgeo", action="store_true", help="Enable ModelScope MGeo GeoETA if installed")
     ap.add_argument("--topk-district", type=int, default=10)
     ap.add_argument("--topk-global", type=int, default=10)

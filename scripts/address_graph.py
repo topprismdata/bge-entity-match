@@ -17,9 +17,11 @@ Core idea (zero geocoding API, zero centroid-fallback bias):
   2-hop + damped 4-hop sparse matrix propagation computes structural graph similarity between
   every (query_store, cand_store) pair in milliseconds, bridging dual-frontage roads via shared AOIs.
 """
+import json
 import re
 from collections import Counter
-from typing import Any, Dict, List, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy import sparse
@@ -163,9 +165,17 @@ def _canonicalize_graph_nodes(all_store_nodes: List[List[Tuple[str, str]]]) -> L
 
 
 class AddressGraph:
-    """Sparse heterogeneous address graph with IDF-weighted 2-hop & 4-hop propagation."""
+    """
+    Sparse heterogeneous address graph with IDF-weighted 2-hop & 4-hop propagation,
+    optionally enriched with offline OpenStreetMap (OSM) Road-Road & AOI-Road topology priors.
+    """
 
-    def __init__(self, q_parsed: List[Dict[str, Any]], c_parsed: List[Dict[str, Any]]):
+    def __init__(
+        self,
+        q_parsed: List[Dict[str, Any]],
+        c_parsed: List[Dict[str, Any]],
+        osm_topology_path: Optional[str] = None,
+    ):
         self.n_q = len(q_parsed)
         self.n_c = len(c_parsed)
         self.n_stores = self.n_q + self.n_c
@@ -238,6 +248,82 @@ class AddressGraph:
         self.q_nodes = all_store_nodes[: self.n_q]
         self.c_nodes = all_store_nodes[self.n_q :]
         self.df = df
+        self.osm_bridge_mat = np.zeros((self.n_q, self.n_c), dtype=np.float64)
+        self.osm_evidence: Dict[Tuple[int, int], str] = {}
+
+        if osm_topology_path and Path(osm_topology_path).exists():
+            self._inject_osm_topology(osm_topology_path)
+
+    def _inject_osm_topology(self, topo_path: str):
+        """
+        Enrich Q x C similarity with degree-damped OSM spatial topology priors:
+          - Road_q intersects Road_c in OSM (bridges dual-frontage streets!)
+          - Road_q borders AOI_c (or AOI_q borders Road_c) in OSM
+        Degree damping 1 / sqrt(deg(r1) * deg(r2)) suppresses long arterial hub roads.
+        """
+        with open(topo_path, "r", encoding="utf-8") as f:
+            topo = json.load(f)
+        road_adj = {k: set(v) for k, v in topo.get("road_adj", {}).items()}
+        aoi_roads_raw = topo.get("aoi_roads", {})
+        # Build canonical AOI stem -> bordering roads map
+        aoi_roads: Dict[str, set] = {}
+        for k, v in aoi_roads_raw.items():
+            ck = _clean_aoi_node(k)
+            if len(k) >= 2 and not re.search(r"[()（）]", k):
+                aoi_roads.setdefault(k, set()).update(v)
+            if ck and len(ck) >= 2 and not re.search(r"[()（）]", ck) and ck not in ("店", "超市", "广场", "小区"):
+                aoi_roads.setdefault(ck, set()).update(v)
+
+        for qi in range(self.n_q):
+            q_roads = [v for t, v in self.q_nodes[qi] if t == "ROAD"]
+            q_aois = [v for t, v in self.q_nodes[qi] if t == "AOI"]
+            if not q_roads and not q_aois:
+                continue
+            for ci in range(self.n_c):
+                c_roads = [v for t, v in self.c_nodes[ci] if t == "ROAD"]
+                c_aois = [v for t, v in self.c_nodes[ci] if t == "AOI"]
+                best_osm = 0.0
+                best_ev = ""
+
+                # 1. Road <-> Road intersection in OSM (different roads that physically cross!)
+                for qr in q_roads:
+                    adj_q = road_adj.get(qr)
+                    if not adj_q:
+                        continue
+                    for cr in c_roads:
+                        if cr != qr and cr in adj_q:
+                            deg_q = max(1, len(adj_q))
+                            deg_c = max(1, len(road_adj.get(cr, [1])))
+                            # Hub-damped score in [0.12, 0.45]
+                            sc = min(0.45, max(0.12, 1.2 / np.sqrt(deg_q * deg_c)))
+                            if sc > best_osm:
+                                best_osm = sc
+                                best_ev = f"OSM路口({qr}×{cr})"
+
+                # 2. AOI <-> Road bordering in OSM
+                for qa in q_aois:
+                    rset = aoi_roads.get(qa)
+                    if rset:
+                        for cr in c_roads:
+                            if cr in rset:
+                                sc = 0.40
+                                if sc > best_osm:
+                                    best_osm = sc
+                                    best_ev = f"OSM临街({qa}↔{cr})"
+                for ca in c_aois:
+                    rset = aoi_roads.get(ca)
+                    if rset:
+                        for qr in q_roads:
+                            if qr in rset:
+                                sc = 0.40
+                                if sc > best_osm:
+                                    best_osm = sc
+                                    best_ev = f"OSM临街({ca}↔{qr})"
+
+                if best_osm > 0:
+                    self.osm_bridge_mat[qi, ci] = best_osm
+                    self.osm_evidence[(qi, ci)] = best_ev
+                    self.sim_mat[qi, ci] = min(1.0, self.sim_mat[qi, ci] + 0.45 * best_osm)
 
     def get_similarity_matrix(self) -> np.ndarray:
         return self.sim_mat

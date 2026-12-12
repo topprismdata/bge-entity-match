@@ -120,6 +120,8 @@ with $(\gamma_{\text{AOI}}, \gamma_{\text{ROAD\_NUM}}, \gamma_{\text{ROAD}}, \ga
 
 **Complexity.** Since each store connects to $O(1)$ anchors (typically 4–10), $W$ has $\text{nnz}(W) = O(N)$, making graph construction and sparse propagation execute in milliseconds ($0.18\text{s}$ for $N=353, |\mathcal{V}_A|=1,081$).
 
+**Optional Offline OSM Spatial Topology Prior (GCJ-02 Offset Immune).** To further resolve dual-frontage pairs even when AOI names are omitted, our graph optionally ingests two pure-topological edge sets extracted offline from open-source OpenStreetMap (`.osm.pbf`): (1) exact `Road`$\leftrightarrow$`Road` junctions sharing an OSM node, weighted with hub-damping $1/\sqrt{\deg(r_1)\deg(r_2)}$ to suppress long urban arterials; and (2) `AOI`$\leftrightarrow$`Road` bordering edges within a 150m polygon buffer. Because only *internal* OSM topological relations are used—never comparing OSM WGS-84 coordinates against Amap GCJ-02 coordinates—the enrichment is **100% immune to GCJ-02 offset** while preserving our geocoding-free, zero-API-cost guarantee. In our Yantai pilot (3,045 OSM roads, 7,540 intersections, 13,668 AOIs; 52.3% road / 46.8% AOI coverage), OSM topology directly bridges 4/9 classic dual-frontage road pairs in 1 hop and yields explicit topological evidence (`✓OSM临街` / `✓OSM路口`) on 17 matched stores in 0.40s.
+
 ### 4.3 Soft Multi-Path Recall, Cascaded Reranking, and 1-to-1 Assignment
 
 Using a single model load of `BAAI/bge-large-zh-v1.5`, we compute pure-address cosine similarity ($s_{\text{bge-addr}}$) and address-first full similarity ($s_{\text{bge-full}}$). To prevent hard district-filter misses, each query's candidate pool is the union:
