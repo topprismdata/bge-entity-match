@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "topo-er"
+version = "2.5.0"
+description = "Geocoding-free, risk-controlled retail entity resolution via geographically scoped Canonical Address Graphs, OSM spatial topology priors, and Split Conformal Prediction."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.11",
+    "pandas>=2.0",
+    "PyYAML>=6.0",
+    "pypinyin>=0.49",
+    "openpyxl>=3.1",
+]
+
+[project.optional-dependencies]
+neural = [
+    "torch>=2.1",
+    "transformers>=4.38",
+    "sentence-transformers>=2.6",
+]
+osm = [
+    "osmium>=3.6",
+    "shapely>=2.0",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.4",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

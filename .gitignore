@@ -2,11 +2,16 @@ __pycache__/
 *.pyc
 *.pyo
 *.npz
-*.emb_cache/
+.pytest_cache/
+.venv/
+venv/
+emb_cache/
+.emb_cache/
 exp_results/
 *.csv
 *.xlsx
 *.xls
+*.manifest.json
 .DS_Store
 match_results/
 *.pkl

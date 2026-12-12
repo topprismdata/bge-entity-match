@@ -15,9 +15,9 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install lightweight test dependencies
-        run: python -m pip install --upgrade pip && pip install pytest numpy scipy pandas pyyaml pypinyin openpyxl
-      - name: Compile all sources
-        run: python -m compileall -q scripts tests
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt pytest
+      - name: Compile all sources (warnings as errors)
+        run: python -W error -m compileall -q scripts tests
       - name: Run negative-control & structural tests (NC01-NC10)
         run: pytest -v tests/
       - name: "Guard: no secrets in repo"
