@@ -102,13 +102,14 @@ python3 scripts/match_structured.py \
 python3 scripts/calibrate_fusion.py export-queue \
   --match-xlsx matched_side_by_side.xlsx --output al_queue.xlsx --n 20
 
-# 第二步：在训练集拟合元融合权重，并在独立随机校准集上计算 Split Conformal 阈值（Type-I FPR <= 0.02）
+# 第二步：在训练集拟合元融合权重，并在独立随机校准集上计算 Split Conformal 阈值，绑定完整 PipelineManifest
 python3 scripts/calibrate_fusion.py fit \
   --train-labeled train_labeled.xlsx --cal-labeled random_cal_labeled.xlsx \
+  --manifest matched_side_by_side.xlsx.manifest.json \
   --alpha 0.02 --output configs/calibrator.json
 
-# 第三步：加载校准器运行推理
-python3 scripts/match_structured.py ... --calibrator configs/calibrator.json
+# 第三步：加载校准器运行推理（严格区分 CERTIFIED_ACCEPT 与 HEURISTIC_ACCEPT）
+python3 scripts/match_structured.py ... --solver one_to_one --calibrator configs/calibrator.json
 ```
 
 ### 3. 经典模式（一次性 / 缓存 / 实验对比）
@@ -139,9 +140,10 @@ python3 scripts/cached_match.py match \
 
 | 模式 | 入口脚本 | 适用场景 |
 | :--- | :--- | :--- |
-| **1. 结构化门店匹配（v2.5 推荐）** | `scripts/match_structured.py` | 同品牌/多系统零售门店对齐、乡镇模糊地址、双面临街、1-to-1 全局匹配、并排审核表导出 |
-| **2. 主动学习与共形校准** | `scripts/calibrate_fusion.py` | 自动筛选高困惑度样本、独立划分拟合元融合权重、硬门控 Type-I FPR 放行阈值 |
-| **2b. 负控与结构测试** | `tests/test_negative_controls.py` | 10 项核心负控单元测试（`NC01–NC10`：跨城隔离、QSR 方位冲突、Conformal 门控） |
+| **1. 结构化门店匹配（v2.5 推荐）** | `scripts/match_structured.py` | 稀疏候选边融合、可插拔 `--solver`（1:1 / N:1 / threshold）、风险状态分离导出与 `.manifest.json` 生成 |
+| **2. 主动学习与共形校准** | `scripts/calibrate_fusion.py` | 自动筛选高困惑度样本、独立划分拟合元融合权重、完整 `PipelineManifest` 与 Type-I FPR 硬门控 |
+| **2a. 控制变量单模块消融** | `scripts/run_ablation.py` | 统一人工真值下的 E0–E5 与 Leave-One-Out 消融（输出 P/R/F1、碰撞数、自动放行与选择性风险） |
+| **2b. 负控与端到端测试（CI）** | `tests/test_negative_controls.py` | 21 项结构、统计与模拟 Embedding 端到端单元测试（`NC01–NC10` + `R2/R3` 全覆盖） |
 | **3. 简单匹配** | `scripts/match.py` | 一次性双表语义匹配 |
 | **4. 缓存匹配** | `scripts/cached_match.py` | 候选库庞大（10W+）且需反复查询的场景 |
 | **5. 实验与 A/B 对比模式** | `scripts/experiment.py`, `scripts/experiment_cross.py` | 系统探索 Top-K / 城市分治 / CrossEncoder 增益 |
@@ -156,17 +158,19 @@ topo-er/
 ├── README_CN.md                     # 中文文档（本文件）
 ├── AGENTS.md                        # 项目级 AI Agent 与研发规范手册
 ├── SKILL.md                         # Agent Skill 说明与变更日志
+├── pyproject.toml                   # 标准打包配置与分组依赖（core / neural / osm / dev）
+├── requirements.txt                 # 核心轻量依赖清单（CI 单一事实源）
+├── DATA_LICENSE_ODbL.md             # 代码（Apache-2.0）与 OSM 衍生数据（ODbL 1.0）许可分离声明
 ├── configs/
 │   ├── ontology_default.yaml        # 通用零售本体默认配置
-│   ├── ontology_jiajiayue.yaml      # 家家悦/烟台领域本体配置示例
-│   └── osm_yantai_topology.json     # 烟台市离线 OSM 三层拓扑先验（ODbL 1.0，详见 DATA_LICENSE_ODbL.md）
+│   ├── ontology_jiajiayue.yaml      # 家家悦/烟台领域本体配置示例（default_scope: 烟台市）
+│   └── osm_yantai_topology.json     # 烟台市离线 OSM v2.0 拓扑先验（ODbL 1.0，详见 DATA_LICENSE_ODbL.md）
 ├── tests/
-│   └── test_negative_controls.py    # NC01–NC10 负控与结构完整性单元测试
-├── DATA_LICENSE_ODbL.md             # 代码（Apache-2.0）与 OSM 衍生数据（ODbL 1.0）许可分离声明
+│   └── test_negative_controls.py    # 21 项负控、结构与模拟 E2E 单元测试
 ├── docs/
 │   ├── DESIGN.md                    # v2.5 免地理编码架构设计文档与统计红线
 │   ├── paper_draft_pathA.md         # 顶会论文大纲与多城市实验执行手册
-│   └── paper_v1_draft.md            # 完整英文论文初稿（评审整改版 v2.1）
+│   └── paper_v1_draft.md            # 完整英文论文初稿（v2.5.0-research-freeze 对齐版）
 └── scripts/
     ├── build_osm_topology.py        # 离线 OSM (.osm.pbf) v2.0 空间拓扑抽取器（保留真实 OSM ID 与多边形轮廓）
     ├── parse_entity.py              # 三段式门店名 + 中文地址要素解析（含拼音同音与可选 MGeo）

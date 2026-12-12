@@ -20,26 +20,38 @@
 
 ## 2. 推荐运行方式
 
-### 2.1 结构化零售门店匹配（推荐默认）
+### 2.1 结构化零售门店匹配（v2.5.0-research-freeze 默认）
 ```bash
 HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false python3 scripts/match_structured.py \
   --query <query.xlsx> --q-sheet <Sheet> \
   --candidates <cand.xlsx> --c-sheet <Sheet> \
   --q-id <ID列> --q-name <名称列> [--q-name2 <高德名称列>] \
-  --q-addr <地址列> [--q-addr2 <高德地址列>] [--q-district <区县列>] [--q-town <乡镇列>] \
-  --c-id <ID列> --c-name <名称列> --c-addr <地址列> [--c-district <区县列>] \
+  --q-addr <地址列> [--q-addr2 <高德地址列>] [--q-district <区县列>] [--q-city <城市列>] [--q-town <乡镇列>] \
+  --c-id <ID列> --c-name <名称列> --c-addr <地址列> [--c-district <区县列>] [--c-city <城市列>] \
   --ontology configs/ontology_default.yaml \
+  --solver one_to_one \
   --rerank-mode cascade \
   --output <output.xlsx>
 ```
+> 运行后会自动生成 `<output.xlsx>.manifest.json`（完整 `PipelineManifest`，供校准器强指纹绑定）。
 
-### 2.2 主动学习与共形预测校准
+### 2.2 主动学习与共形预测校准（严格独立划分 + Manifest 绑定）
 ```bash
-# 导出高不确定性待标注队列
+# 导出高不确定性待标注队列（仅用于训练集标注，严禁充当校准集）
 python3 scripts/calibrate_fusion.py export-queue --match-xlsx <output.xlsx> --output al_queue.xlsx --n 20
 
-# 拟合元融合器与 Conformal 放行阈值（正式实验请使用独立随机校准集，且负样本 >= ceil(1/alpha)-1）
-python3 scripts/calibrate_fusion.py fit --labeled <labeled.xlsx> --alpha 0.02 --output configs/calibrator.json
+# 在 --train-labeled 拟合元融合器，并在独立随机 --cal-labeled 计算 Split Conformal 阈值（n_neg_cal >= ceil(1/alpha)-1）
+python3 scripts/calibrate_fusion.py fit \
+  --train-labeled <train_labeled.xlsx> \
+  --cal-labeled <random_cal_labeled.xlsx> \
+  --manifest <output.xlsx>.manifest.json \
+  --alpha 0.02 --output configs/calibrator.json
+```
+
+### 2.3 测试与受控消融
+```bash
+# 运行全部 21 项负控与端到端单元测试（无需 torch/GPU）
+python3 -W error -m compileall -q scripts tests && pytest -v tests/
 ```
 
 ---

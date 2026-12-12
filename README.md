@@ -165,13 +165,15 @@ python3 scripts/match_structured.py \
 python3 scripts/calibrate_fusion.py export-queue \
   --match-xlsx matched_side_by_side.xlsx --output al_queue.xlsx --n 20
 
-# Step 2: Fit L2 meta-fusion weights on --train-labeled & calibrate on INDEPENDENT --cal-labeled (Type-I FPR <= alpha)
+# Step 2: Fit L2 meta-fusion weights on --train-labeled & calibrate on INDEPENDENT --cal-labeled,
+#         binding the full PipelineManifest emitted alongside matched_side_by_side.xlsx
 python3 scripts/calibrate_fusion.py fit \
   --train-labeled train_labeled.xlsx --cal-labeled random_cal_labeled.xlsx \
+  --manifest matched_side_by_side.xlsx.manifest.json \
   --alpha 0.02 --output configs/calibrator.json
 
-# Step 3: Run inference with calibrated probabilities & Conformal acceptance gate
-python3 scripts/match_structured.py ... --calibrator configs/calibrator.json
+# Step 3: Run inference with fail-closed Conformal gate (CERTIFIED_ACCEPT vs HEURISTIC_ACCEPT)
+python3 scripts/match_structured.py ... --solver one_to_one --calibrator configs/calibrator.json
 ```
 
 ### 3. Classic Modes (One-Shot / Cached / Experiment)
@@ -199,9 +201,10 @@ python3 scripts/cached_match.py match --query stores.csv --candidates enterprise
 
 | Mode | Script | Best For |
 | :--- | :--- | :--- |
-| **Structured Match (v2.5)** | `scripts/match_structured.py` | Same-brand / multi-system retail store matching, imprecise Chinese addresses, 1-to-1 assignment, side-by-side audit Excel |
-| **Conformal Calibration** | `scripts/calibrate_fusion.py` | Active learning queue export + independent-split meta-fusion fitting + hard-gated Split Conformal Type-I FPR bounds |
-| **Negative Controls (CI)** | `tests/test_negative_controls.py` | 10 structural & statistical negative controls (`NC01–NC10`: cross-city scope isolation, QSR conflicts, Conformal gates) |
+| **Structured Match (v2.5)** | `scripts/match_structured.py` | Same-brand / multi-system retail store matching, sparse candidate-edge fusion, pluggable `--solver` (`one_to_one`/`many_to_one`/`threshold`), risk-state separated Excel + `.manifest.json` |
+| **Conformal Calibration** | `scripts/calibrate_fusion.py` | Active learning queue export + independent-split meta-fusion fitting + fail-closed `PipelineManifest` & Split Conformal Type-I FPR gates |
+| **Controlled Ablation** | `scripts/run_ablation.py` | Unified-GT single-module ablation (`E0–E5` & leave-one-out) reporting P/R/F1, collisions, and selective risk |
+| **Negative Controls (CI)** | `tests/test_negative_controls.py` | 21 structural, statistical, and mock-embedding E2E tests (`NC01–NC10`, `WP03–WP04`, `R2/R3` closures) |
 | **Simple Match** | `scripts/match.py` | One-shot cross-table semantic matching |
 | **Cached Match** | `scripts/cached_match.py` | Repeated queries against large static registries (100K+ candidates) |
 | **Experiment / A-B Mode** | `scripts/experiment.py`, `scripts/experiment_cross.py` | Systematic Top-K / city-filter / CrossEncoder evaluation |
@@ -216,17 +219,19 @@ topo-er/
 ├── README_CN.md                     # Chinese overview
 ├── AGENTS.md                        # Developer & AI agent guardrails
 ├── SKILL.md                         # Agent skill specification & changelog
+├── pyproject.toml                   # Package metadata & optional dependency groups (core / neural / osm / dev)
+├── requirements.txt                 # Core lightweight runtime dependencies (used by CI)
+├── DATA_LICENSE_ODbL.md             # Code (Apache-2.0) vs. OSM-derived data (ODbL 1.0) notice
 ├── configs/
 │   ├── ontology_default.yaml        # Generic retail ontology template
-│   ├── ontology_jiajiayue.yaml      # Example brand/region ontology (zero-code adaptation)
-│   └── osm_yantai_topology.json     # Offline OSM 3-layer topology prior (ODbL 1.0, see DATA_LICENSE_ODbL.md)
+│   ├── ontology_jiajiayue.yaml      # Example brand/region ontology (default_scope: 烟台市)
+│   └── osm_yantai_topology.json     # Offline OSM v2.0 topology prior (ODbL 1.0, see DATA_LICENSE_ODbL.md)
 ├── tests/
-│   └── test_negative_controls.py    # NC01–NC10 structural & statistical negative-control suite
-├── DATA_LICENSE_ODbL.md             # Code (Apache-2.0) vs. OSM-derived data (ODbL 1.0) notice
+│   └── test_negative_controls.py    # 21 structural, statistical & mock-E2E tests (NC01–NC10 + R2/R3)
 ├── docs/
 │   ├── DESIGN.md                    # v2.5 geocoding-free architecture & statistical red lines
 │   ├── paper_draft_pathA.md         # Industrial research paper blueprint & evaluation protocol
-│   └── paper_v1_draft.md            # Full v2.1 research paper draft (technical-review aligned)
+│   └── paper_v1_draft.md            # Full v2.1 research paper draft (v2.5.0-research-freeze aligned)
 └── scripts/
     ├── build_osm_topology.py        # Offline OSM (.osm.pbf) v2.0 spatial topology extractor (real OSM IDs + polygons)
     ├── parse_entity.py              # 3-part store name & hierarchical Chinese address parser (+ optional MGeo)
