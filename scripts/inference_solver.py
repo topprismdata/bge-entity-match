@@ -4,25 +4,27 @@ Decoupled Constrained Inference Solver Interface (TopoER Layer 4).
 
 Separates the mathematical entity-identity objective:
     max_X  sum_{i,j} x_{ij} U_{ij} - lambda * Phi(X)
-from any single business cardinality assumption (P1-06).
+from any single business cardinality assumption (P1-06 / R2-04).
+
+Accepts EITHER:
+  - Sparse candidate edge dict: Dict[int, Dict[int, float]]  (O(|E|) memory!)
+  - Dense utility matrix: np.ndarray of shape (n_q, n_c)      (legacy / ablation compatibility)
 
 Supported backends:
   - one_to_one  (HungarianSolver): Exact 1:1 bipartite assignment with virtual
-                rejection columns (+unmatch_th). Best for canonical 1:1 store master alignment.
-  - many_to_one (ManyToOneSolver): Allows multiple query accounts (N) to resolve to
-                the same physical store candidate (1), e.g., multiple distributor/SFA codes
-                sharing one physical outlet.
-  - threshold   (ThresholdSolver): Independent top-1 acceptance above threshold without
-                mutual-exclusion constraints (equivalent to many_to_one with optional top-k).
+                rejection columns (+unmatch_th) restricted to active candidate columns.
+  - many_to_one (ManyToOneSolver): O(|E|) N:1 assignment allowing multiple query accounts
+                to resolve to the same physical store candidate.
+  - threshold   (ThresholdSolver): O(|E|) unconstrained top-1 linkage above threshold.
 """
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 
 def solve_assignment(
-    fused_mat: np.ndarray,
+    fused_utility: Union[np.ndarray, Dict[int, Dict[int, float]]],
     unique_q_idx: List[int],
     unmatch_th: float,
     mode: str = "one_to_one",
@@ -31,7 +33,7 @@ def solve_assignment(
     Solve constrained entity linkage over unique query indices.
 
     Args:
-        fused_mat: (n_q, n_c) utility matrix U_{ij} (unscored pairs < 0).
+        fused_utility: Sparse edge dict {qi: {ci: score}} OR dense (n_q, n_c) numpy array.
         unique_q_idx: List of unique query row indices to solve jointly.
         unmatch_th: Minimum utility threshold to link a query to a candidate.
         mode: One of {'one_to_one', 'many_to_one', 'threshold'}.
@@ -39,37 +41,76 @@ def solve_assignment(
     Returns:
         Mapping {qi: matched_ci or None}.
     """
-    n_c = fused_mat.shape[1]
     n_uq = len(unique_q_idx)
-    assigned: Dict[int, Optional[int]] = {}
+    if n_uq == 0:
+        return {}
 
-    if n_uq == 0 or n_c == 0:
-        return {qi: None for qi in unique_q_idx}
-
-    if mode == "one_to_one":
-        # Positive +unmatch_th in virtual rejection columns ensures linear_sum_assignment(-cost_mat)
-        # prefers any candidate with U_{ij} > unmatch_th and prefers rejection over U_{ij} < unmatch_th.
-        cost_mat = np.full((n_uq, n_c + n_uq), unmatch_th, dtype=np.float64)
-        for r_i, qi in enumerate(unique_q_idx):
-            cost_mat[r_i, :n_c] = fused_mat[qi]
-        row_ind, col_ind = linear_sum_assignment(-cost_mat)
-        for r_i, c_i in zip(row_ind, col_ind):
-            qi = unique_q_idx[r_i]
-            if c_i < n_c and fused_mat[qi, c_i] >= unmatch_th:
-                assigned[qi] = int(c_i)
-            else:
-                assigned[qi] = None
-        return assigned
+    is_sparse = isinstance(fused_utility, dict)
 
     if mode in ("many_to_one", "threshold"):
-        # N:1 or unconstrained top-1: each query links to its highest-utility physical store >= unmatch_th
-        for qi in unique_q_idx:
-            row = fused_mat[qi]
-            best_ci = int(np.argmax(row))
-            if float(row[best_ci]) >= unmatch_th:
-                assigned[qi] = best_ci
-            else:
-                assigned[qi] = None
+        assigned: Dict[int, Optional[int]] = {}
+        if is_sparse:
+            for qi in unique_q_idx:
+                c_scores = fused_utility.get(qi)
+                if not c_scores:
+                    assigned[qi] = None
+                    continue
+                best_ci, best_sc = max(c_scores.items(), key=lambda kv: kv[1])
+                assigned[qi] = int(best_ci) if float(best_sc) >= unmatch_th else None
+        else:
+            n_c = fused_utility.shape[1]
+            if n_c == 0:
+                return {qi: None for qi in unique_q_idx}
+            for qi in unique_q_idx:
+                row = fused_utility[qi]
+                best_ci = int(np.argmax(row))
+                assigned[qi] = best_ci if float(row[best_ci]) >= unmatch_th else None
         return assigned
+
+    if mode == "one_to_one":
+        assigned = {}
+        if is_sparse:
+            # Restrict Hungarian columns ONLY to active candidates present in sparse edges E
+            active_c_set = set()
+            for qi in unique_q_idx:
+                for ci, sc in fused_utility.get(qi, {}).items():
+                    if sc >= unmatch_th:
+                        active_c_set.add(int(ci))
+            if not active_c_set:
+                return {qi: None for qi in unique_q_idx}
+            active_c = sorted(active_c_set)
+            c_to_col = {ci: idx for idx, ci in enumerate(active_c)}
+            n_ac = len(active_c)
+            cost_mat = np.full((n_uq, n_ac + n_uq), -1.0, dtype=np.float64)
+            # Virtual rejection columns carry +unmatch_th
+            cost_mat[:, n_ac:] = unmatch_th
+            for r_i, qi in enumerate(unique_q_idx):
+                for ci, sc in fused_utility.get(qi, {}).items():
+                    col = c_to_col.get(int(ci))
+                    if col is not None:
+                        cost_mat[r_i, col] = float(sc)
+            row_ind, col_ind = linear_sum_assignment(-cost_mat)
+            for r_i, col_i in zip(row_ind, col_ind):
+                qi = unique_q_idx[r_i]
+                if col_i < n_ac and cost_mat[r_i, col_i] >= unmatch_th:
+                    assigned[qi] = active_c[int(col_i)]
+                else:
+                    assigned[qi] = None
+            return assigned
+        else:
+            n_c = fused_utility.shape[1]
+            if n_c == 0:
+                return {qi: None for qi in unique_q_idx}
+            cost_mat = np.full((n_uq, n_c + n_uq), unmatch_th, dtype=np.float64)
+            for r_i, qi in enumerate(unique_q_idx):
+                cost_mat[r_i, :n_c] = fused_utility[qi]
+            row_ind, col_ind = linear_sum_assignment(-cost_mat)
+            for r_i, c_i in zip(row_ind, col_ind):
+                qi = unique_q_idx[r_i]
+                if c_i < n_c and fused_utility[qi, c_i] >= unmatch_th:
+                    assigned[qi] = int(c_i)
+                else:
+                    assigned[qi] = None
+            return assigned
 
     raise ValueError(f"Unsupported constrained inference solver mode: {mode!r}")

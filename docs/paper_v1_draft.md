@@ -194,17 +194,19 @@ While Benchmark A confirms that city pre-filtering and CrossEncoder reranking yi
 
 *Note on pairwise metric accounting and statistical power:* Among 118 true matches, **TopoER** matches 117 accurately and disagrees on 1 record (`Row 74`, where SFA name `渔港路店` conflicts with Amap POI name `龙口三店` at `振兴中路26号`). Under strict pairwise evaluation, both Precision and Recall are $117/118 = 99.15\%$ ($\text{F1} = 99.15\%$). Crucially, `Row 74` is routed to `Gray-Zone Review` rather than auto-accepted, yielding **0 / 104 (0.00%)** observed auto-accept errors (one-sided 95% exact binomial upper bound $= 2.84\%$; certifying $<2\%$ error at 95% confidence under zero observed errors requires $n \ge 149$ independent auto-accepted samples).
 
-#### Table 2b: Controlled Single-Module Ablation on Yantai Pilot (`scripts/run_ablation.py`, 122 × 231, CE Off)
-| Ablation Arm | Precision | Recall | F1 | Non-Dup Collisions | Key Takeaway |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| E0: Lexical SequenceMatcher (N:1) | 90.48% | 48.31% | 62.98% | 4 | Fails on address rewrites & aliases |
-| E1: Dual-Channel BGE Only (N:1) | 72.03% | 72.03% | 72.03% | 24 | Severe same-brand / sequence collisions |
-| E2: BGE + Structured Slot (N:1) | 98.32% | 99.15% | 98.73% | 2 | **+26.70 pp F1** from ontology + slot parsing |
-| E3: E2 + AddressGraph (no OSM, N:1) | 98.32% | 99.15% | 98.73% | 2 | Saturated F1; boosts auto-accept coverage |
-| E4: E3 + OSM/QSR v2.0 (N:1) | 98.32% | 99.15% | 98.73% | 2 | **0 broken rows**; raises CE-off auto-accept to 105/122 |
-| **E5: Full TopoER (1:1 Hungarian)** | **99.15%\*** | **99.15%\*** | **99.15%\*** | **0** | Eliminates remaining 1-to-1 collisions |
+#### Table 2b: Unified-Ground-Truth Single-Module Ablation on Yantai Pilot (`scripts/run_ablation.py`, 122 × 231, CE Off)
+| Ablation Arm | Precision | Recall | F1 | Non-Dup Collisions | Heuristic Auto-Accept | Auto-Accept Err | Key Takeaway |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| E0: Lexical SequenceMatcher (N:1) | 90.48% | 48.31% | 62.98% | 4 | 30 / 122 | 0 | Fails on address rewrites & aliases |
+| E1: Dual-Channel BGE Only (N:1) | 71.19% | 71.19% | 71.19% | 24 | 43 / 122 | 1 | Severe same-brand collisions & 1 auto-error |
+| E2: BGE + Structured Slot (N:1) | 97.48% | 98.31% | 97.89% | 2 | 93 / 122 | 0 | **+26.70 pp F1**, eliminates auto-accept error |
+| E3: E2 + AddressGraph (no OSM, N:1) | 97.48% | 98.31% | 97.89% | 2 | 104 / 122 | 0 | **+11 zero-error auto-accepts (+9.0 pp)** without CE |
+| E4: E3 + OSM/QSR v2.0 (N:1) | 97.48% | 98.31% | 97.89% | 2 | 105 / 122 | 0 | **0 broken rows**; +1 zero-error auto-accept |
+| **E5: Full TopoER (1:1 Hungarian)** | **99.15%** | **99.15%** | **99.15%** | **0** | **105 / 122** | **0** | **+1.26 pp F1**, 0 non-dup collisions, 86.1% coverage |
+| LOO (-Graph & -OSM, 1:1) | 99.15% | 99.15% | 99.15% | 0 | 93 / 122 | 0 | Removing spatial graph drops coverage by -9.8 pp |
+| LOO (-OSM only, 1:1) | 99.15% | 99.15% | 99.15% | 0 | 104 / 122 | 0 | OSM adds +1 coverage here; F1 gain needs harder cities |
 
-*\*Note:* `run_ablation.py` evaluated against the v2 reference yields 100.00% agreement on E5 (`0 fixed / 0 broken` by OSM/QSR); accounting for the 1 audited disagreement on `Row 74`, true audited pairwise metrics are **99.15% P / 99.15% R / 99.15% F1**. Because Yantai pilot F1 is already saturated after Slot + Hungarian, OSM/QSR's measured contribution here is **confidence separation** (105/122 high-confidence auto-accept in 26.2s without CrossEncoder, 0 errors); isolating independent F1 gains from OSM/QSR requires larger multi-city stress benchmarks (Table 3).
+*Note:* Every arm in Table 2b is evaluated on the **identical unified audited ground truth** (118 true matches including the Row 74 conflict + 4 true non-matches) with CrossEncoder disabled. This cleanly separates **Ground Truth Accuracy** (`P/R/F1`) from **Selective Risk** (`Heuristic Auto-Accept` & `Auto-Accept Err`, labeled `HEURISTIC_ACCEPT` — not `CERTIFIED_ACCEPT` — in the absence of an independent calibration split). Notably, spatial topology (AddressGraph + OSM/QSR) raises zero-error auto-acceptance from 93 to 105 (+12 stores, cutting manual review by 48% without neural reranking), pointing directly to **spatial-knowledge substitution for expensive neural inference**.
 
 #### Table 3: Multi-City Baseline Comparison (`[TBD]` — Student Evaluation Template)
 | Method | Urban F1 | Rural/Township F1 | Dual-Frontage Recall | 1-to-1 Conflict Rate | Latency (s / 1K) |

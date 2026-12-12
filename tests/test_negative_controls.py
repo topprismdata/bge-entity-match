@@ -78,6 +78,7 @@ def test_nc01_cross_city_homonymous_road_no_collision():
 def test_nc02_cross_scope_osm_bridge_blocked(tmp_path):
     """NC02: OSM road/AOI topology must NEVER bridge entities from different geographic scopes."""
     topo = {
+        "geographic_scope": "烟台市",
         "road_adj": {"迎春大街": ["观海路"], "观海路": ["迎春大街"]},
         "road_same_block": {},
         "aoi_roads": {"万达广场": ["迎春大街"]},
@@ -152,6 +153,7 @@ def test_nc05_qsr_compatibility_conflicts_and_non_sufficiency():
 def test_nc06_high_degree_arterial_road_damping(tmp_path):
     """NC06: High-degree arterial road intersection gets strictly smaller OSM boost than local intersection."""
     topo = {
+        "geographic_scope": "测试市",
         "road_adj": {
             "主干道A": [f"支路{i}" for i in range(1, 30)] + ["主干道B"],
             "主干道B": [f"次路{i}" for i in range(1, 30)] + ["主干道A"],
@@ -357,3 +359,193 @@ def test_wp04_decoupled_inference_solvers():
 
     a_th = solve_assignment(fused, u_idx, unmatch_th=0.62, mode="threshold")
     assert a_th == {0: 0, 1: 0, 2: None}
+
+
+def test_r2_01_homonymous_ambiguity_abstention_and_road_disambiguation(tmp_path):
+    """R2-01: Identical (ref_name, tgt_name, dir, dist) with 2 OSM ID pairs abstains unless disambiguated by road."""
+    topo = {
+        "schema_version": "2.0",
+        "geographic_scope": "烟台市",
+        "road_adj": {},
+        "road_same_block": {},
+        "aoi_roads": {},
+        "multi_instance_aois": {
+            "实验小学": [
+                {"entity_id": "way:1001", "roads": ["滨海路"]},
+                {"entity_id": "way:9999", "roads": ["机场路"]},
+            ],
+            "万达广场": [
+                {"entity_id": "way:2001", "roads": ["滨海路"]},
+                {"entity_id": "way:8888", "roads": ["机场路"]},
+            ],
+        },
+        "aoi_dir_edges": {
+            "实验小学": [
+                ["万达广场", "E", "mid", "way:1001", "way:2001"],
+                ["万达广场", "E", "mid", "way:9999", "way:8888"],
+            ]
+        },
+    }
+    topo_file = tmp_path / "osm_ambig.json"
+    topo_file.write_text(json.dumps(topo, ensure_ascii=False), encoding="utf-8")
+
+    # Case A: No local road context -> MUST ABSTAIN (ambiguity unresolved)
+    q_ambig = [_make_entity(scope="烟台市", spatial_rels=[{"rel": "CARDINAL", "dir": "E", "dist": "mid", "ref": "实验小学"}])]
+    c_ambig = [_make_entity(scope="烟台市", aois=["万达广场"])]
+    g_ambig = AddressGraph(q_ambig, c_ambig, osm_topology_path=str(topo_file))
+    assert g_ambig.pair_score(0, 0) == 0.0
+    assert g_ambig.osm_ambiguity_abstentions >= 1
+
+    # Case B: Local road context ('滨海路') disambiguates to [way:1001->way:2001]
+    q_dis = [_make_entity(scope="烟台市", roads=["滨海路"], spatial_rels=[{"rel": "CARDINAL", "dir": "E", "dist": "mid", "ref": "实验小学"}])]
+    c_dis = [_make_entity(scope="烟台市", aois=["万达广场"])]
+    g_dis = AddressGraph(q_dis, c_dis, osm_topology_path=str(topo_file))
+    assert g_dis.pair_score(0, 0) > 0.0
+    assert "way:1001->way:2001" in g_dis.osm_evidence.get((0, 0), "")
+
+
+def test_r2_02_wrong_city_osm_scope_blocked(tmp_path):
+    """R2-02: Wrong-city OSM (Qingdao stores + Yantai OSM) and unscoped stores MUST NOT inject Yantai OSM."""
+    topo = {
+        "schema_version": "2.0",
+        "geographic_scope": "烟台市",
+        "road_adj": {"人民路": ["中山路"], "中山路": ["人民路"]},
+        "road_same_block": {},
+        "aoi_roads": {},
+        "aoi_dir_edges": {},
+    }
+    topo_file = tmp_path / "yantai_only.json"
+    topo_file.write_text(json.dumps(topo, ensure_ascii=False), encoding="utf-8")
+
+    # Qingdao + Qingdao with Yantai OSM -> BLOCKED
+    g_qd = AddressGraph(
+        [_make_entity(scope="青岛市", roads=["人民路"])],
+        [_make_entity(scope="青岛市", roads=["中山路"])],
+        osm_topology_path=str(topo_file),
+    )
+    assert g_qd.pair_score(0, 0) == 0.0
+    assert len(g_qd.osm_evidence) == 0
+
+    # DEFAULT_SCOPE + DEFAULT_SCOPE with Yantai OSM (allow_unscoped_osm=False) -> BLOCKED
+    g_def = AddressGraph(
+        [_make_entity(scope="DEFAULT_SCOPE", roads=["人民路"])],
+        [_make_entity(scope="DEFAULT_SCOPE", roads=["中山路"])],
+        osm_topology_path=str(topo_file),
+        allow_unscoped_osm=False,
+    )
+    assert g_def.pair_score(0, 0) == 0.0
+
+    # Yantai + Yantai with Yantai OSM -> ALLOWED
+    g_yt = AddressGraph(
+        [_make_entity(scope="烟台市", roads=["人民路"])],
+        [_make_entity(scope="烟台市", roads=["中山路"])],
+        osm_topology_path=str(topo_file),
+    )
+    assert g_yt.pair_score(0, 0) > 0.0
+
+
+def test_r2_03_calibrator_overlap_and_fingerprint_fail_closed(tmp_path):
+    """R2-03: Identical train/cal files, pair overlap, or pipeline fingerprint mismatch fail closed."""
+    import pandas as pd
+    from calibrate_fusion import fit_and_save_calibrator
+
+    rows = []
+    for i in range(60):
+        rows.append({
+            "Query编码": f"Q{i}", "Candidate编码": f"C{i}",
+            "槽位结构分": 0.9 if i < 10 else 0.1,
+            "图结构分": 0.8 if i < 10 else 0.0,
+            "BGE全文本分": 0.9 if i < 10 else 0.3,
+            "BGE纯地址分": 0.9 if i < 10 else 0.3,
+            "CE全文本分": 0.0, "是否同区县_num": 1.0, "Top1_Top2分差": 0.3,
+            "人工判定(1匹配/0不匹配)": 1 if i < 10 else 0,
+        })
+    f_same = tmp_path / "same.csv"
+    pd.DataFrame(rows).to_csv(f_same, index=False)
+    out_bad = tmp_path / "cal_same.json"
+    fit_and_save_calibrator(str(f_same), str(f_same), str(out_bad), alpha=0.02)
+    cal_bad = json.loads(out_bad.read_text(encoding="utf-8"))
+    assert cal_bad["conformal_sla_enabled"] is False
+    ok, reason = validate_calibrator(cal_bad)
+    assert not ok
+
+    # Fingerprint mismatch rejection
+    valid_cal = {
+        "conformal_sla_enabled": True,
+        "alpha": 0.02,
+        "conformal_accept_th": 0.85,
+        "reject_th": 0.35,
+        "pipeline_fingerprint": {"model": "BAAI/bge-large-zh-v1.5", "rerank_mode": "cascade", "solver": "one_to_one"},
+        "calibration_stats": {"independent_cal_split": True, "n_neg_cal": 60, "train_cal_overlap": 0},
+    }
+    ok_match, _ = validate_calibrator(valid_cal, runtime_fingerprint={"model": "BAAI/bge-large-zh-v1.5", "rerank_mode": "cascade", "solver": "one_to_one"})
+    assert ok_match
+    ok_diff, reason_diff = validate_calibrator(valid_cal, runtime_fingerprint={"model": "BAAI/bge-large-zh-v1.5", "rerank_mode": "off", "solver": "one_to_one"})
+    assert not ok_diff
+    assert "fingerprint" in reason_diff.lower()
+
+
+def test_r2_04_sparse_inference_solver():
+    """R2-04: solve_assignment works directly on sparse edge dicts without dense matrices."""
+    edges = {
+        0: {10: 0.95, 20: 0.40},
+        1: {10: 0.88, 20: 0.80},
+        2: {10: 0.30},
+    }
+    assert solve_assignment(edges, [0, 1, 2], unmatch_th=0.62, mode="one_to_one") == {0: 10, 1: 20, 2: None}
+    assert solve_assignment(edges, [0, 1, 2], unmatch_th=0.62, mode="many_to_one") == {0: 10, 1: 10, 2: None}
+
+
+def test_r2_05_e2e_many_to_one_export_and_risk_states(tmp_path, monkeypatch):
+    """R2-05: Mock-embedding E2E pipeline under many_to_one exports 4-sheet Excel without ValueError."""
+    import types
+    import pandas as pd
+    import match_structured as ms
+
+    # Mock encode_bge to deterministic normalized vectors (zero torch/HF calls!)
+    def _mock_encode(texts, model_name="mock", batch_size=32):
+        vecs = np.zeros((len(texts), 4), dtype=np.float64)
+        for i, t in enumerate(texts):
+            if "星湖街" in t or "创意园" in t:
+                vecs[i] = [1.0, 0.0, 0.0, 0.0]
+            else:
+                vecs[i] = [0.0, 1.0, 0.0, 0.0]
+        return vecs
+
+    monkeypatch.setattr(ms, "encode_bge", _mock_encode)
+
+    q_csv = tmp_path / "q.csv"
+    c_csv = tmp_path / "c.csv"
+    out_xlsx = tmp_path / "out_m2o.xlsx"
+
+    # Two distinct query codes pointing to the SAME physical store (N:1 many_to_one!)
+    pd.DataFrame([
+        {"qid": "SFA_001", "qname": "超市创意园店", "qaddr": "苏州市工业园区星湖街328号创意园", "qdist": "工业园区", "qcity": "苏州市"},
+        {"qid": "SFA_002", "qname": "超市星湖街店", "qaddr": "苏州市工业园区星湖街328号创意园1楼", "qdist": "工业园区", "qcity": "苏州市"},
+    ]).to_csv(q_csv, index=False)
+    pd.DataFrame([
+        {"cid": "POS_100", "cname": "创意园旗舰店", "caddr": "工业园区星湖街328号创意园", "cdist": "工业园区", "ccity": "苏州市"},
+    ]).to_csv(c_csv, index=False)
+
+    args = types.SimpleNamespace(
+        query=str(q_csv), q_sheet=None, candidates=str(c_csv), c_sheet=None,
+        q_id="qid", q_name="qname", q_name2=None, q_addr="qaddr", q_addr2=None,
+        q_district="qdist", q_city="qcity", q_town=None,
+        c_id="cid", c_name="cname", c_addr="caddr", c_district="cdist", c_city="ccity",
+        ontology=None, model="mock-bge", reranker="mock-ce", rerank_mode="off",
+        no_reranker=True, no_graph=False, osm_topology=None, allow_unscoped_osm=False,
+        use_mgeo=False, topk_district=5, topk_global=5, unmatch_th=0.60,
+        solver="many_to_one", calibrator=None, export_al_queue=None, al_n=10,
+        output=str(out_xlsx),
+    )
+    ms.run_pipeline(args)
+
+    assert out_xlsx.exists()
+    df_m = pd.read_excel(out_xlsx, sheet_name="匹配明细")
+    df_rev = pd.read_excel(out_xlsx, sheet_name="候选反向覆盖视图")
+    assert len(df_m) == 2
+    assert list(df_m["Candidate编码"]) == ["POS_100", "POS_100"]
+    # Without a validated calibrator, risk state MUST be HEURISTIC_ACCEPT (never CERTIFIED_ACCEPT!)
+    assert set(df_m["风险决策状态"]) == {"HEURISTIC_ACCEPT"}
+    assert int(df_rev.loc[0, "匹配Query数"]) == 2
+    assert "SFA_001" in str(df_rev.loc[0, "对应Query编码"]) and "SFA_002" in str(df_rev.loc[0, "对应Query编码"])

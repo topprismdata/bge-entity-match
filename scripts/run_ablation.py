@@ -39,12 +39,17 @@ from parse_entity import AddressParser, compute_slot_alignment, load_ontology, n
 
 def evaluate_predictions(
     assigned: Dict[int, Optional[int]],
+    fused_mat: np.ndarray,
+    slot_mat: np.ndarray,
     q_parsed: List[dict],
     c_parsed: List[dict],
     gt_map: Dict[int, str],
+    unmatch_th: float,
+    high_th: float,
 ) -> Dict[str, object]:
-    """Strict pairwise Precision / Recall / F1 + 1-to-1 collision audit."""
+    """Strict pairwise Ground-Truth Accuracy (P/R/F1) + Selective Risk (Heuristic Auto-Accept)."""
     tp = fp = fn = tn = 0
+    auto_accept = auto_err = 0
     cand_counts: Dict[str, int] = {}
     pred_map: Dict[int, str] = {}
 
@@ -74,6 +79,22 @@ def evaluate_predictions(
                 fp += 1
                 fn += 1
 
+        # Replicate heuristic auto-accept gate (same-district + high score + margin >= 0.08)
+        if ci is not None:
+            cp = c_parsed[ci]
+            same_d = (qp["dist"] == cp["dist"]) or (not qp["dist"]) or (not cp["dist"])
+            sc = float(fused_mat[qi, ci])
+            sl = float(slot_mat[qi, ci])
+            row = fused_mat[qi]
+            order = np.argsort(-row)
+            alt_ci = int(order[0]) if int(order[0]) != ci else (int(order[1]) if len(order) > 1 else ci)
+            margin_ok = not (alt_ci != ci and float(row[alt_ci]) >= unmatch_th and (sc - float(row[alt_ci])) < 0.08)
+            is_auto = same_d and margin_ok and (sc >= high_th or (sl >= 0.45 and sc >= unmatch_th + 0.12))
+            if is_auto:
+                auto_accept += 1
+                if pred_cid != gt_cid:
+                    auto_err += 1
+
     prec = tp / max(1, tp + fp)
     rec = tp / max(1, tp + fn)
     f1 = 2 * prec * rec / max(1e-12, prec + rec)
@@ -87,6 +108,8 @@ def evaluate_predictions(
         "recall": rec,
         "f1": f1,
         "collisions": collisions,
+        "auto_accept": auto_accept,
+        "auto_err": auto_err,
         "pred_map": pred_map,
     }
 
@@ -114,6 +137,7 @@ def main():
     ap.add_argument("--osm-topology", default=None)
     ap.add_argument("--gt-xlsx", required=True, help="Audited Excel workbook with Query行号 & Candidate编码 columns")
     ap.add_argument("--gt-sheet", default="匹配明细")
+    ap.add_argument("--gt-overrides", default="", help="Optional comma-separated audited overrides, e.g. '74:TRUE_CID'")
     ap.add_argument("--model", default="BAAI/bge-large-zh-v1.5")
     ap.add_argument("--unmatch-th", type=float, default=None)
     args = ap.parse_args()
@@ -123,19 +147,25 @@ def main():
     weights = ontology.get("weights", {})
     thresholds = ontology.get("thresholds", {})
     unmatch_th = float(args.unmatch_th if args.unmatch_th is not None else thresholds.get("unmatched", 0.62))
+    high_th = float(thresholds.get("high_confidence", 0.76))
 
     q_df = load_table(args.query, args.q_sheet)
     c_df_raw = load_table(args.candidates, args.c_sheet)
     c_df_raw["_norm_id"] = c_df_raw[args.c_id].apply(norm_id)
     c_df = c_df_raw.drop_duplicates(subset=["_norm_id"], keep="first").reset_index(drop=True)
 
-    # Load ground truth map: Query行号 -> GT Candidate编码 ("" for true non-match)
+    # Load unified ground truth map: Query行号 -> GT Candidate编码 ("" for true non-match)
     gt_df = pd.read_excel(args.gt_xlsx, sheet_name=args.gt_sheet)
     gt_map: Dict[int, str] = {}
     for _, r in gt_df.iterrows():
         qrow = int(r["Query行号"])
         cid = norm_id(r.get("Candidate编码", ""))
         gt_map[qrow] = cid
+    if args.gt_overrides.strip():
+        for tok in args.gt_overrides.split(","):
+            if ":" in tok:
+                k_s, v_s = tok.split(":", 1)
+                gt_map[int(k_s.strip())] = v_s.strip()
 
     known_districts = set()
     if args.q_district and args.q_district in q_df.columns:
@@ -238,15 +268,16 @@ def main():
     ]
 
     results = {}
-    print("\n| Arm | TP | FP | FN | TN | Precision | Recall | F1 | 1:1 Collisions |")
-    print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    print("\n| Arm | TP | FP | FN | TN | Precision | Recall | F1 | Collisions | Auto-Accept | Auto-Err |")
+    print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for name, mat, th, solver_mode in arms:
         assign = _expand_dups(solve_assignment(mat, unique_q_idx, th, mode=solver_mode))
-        ev = evaluate_predictions(assign, q_parsed, c_parsed, gt_map)
+        ev = evaluate_predictions(assign, mat, slot_mat, q_parsed, c_parsed, gt_map, th, high_th)
         results[name] = ev
         print(
             f"| {name} | {ev['tp']} | {ev['fp']} | {ev['fn']} | {ev['tn']} | "
-            f"{ev['precision']:.2%} | {ev['recall']:.2%} | {ev['f1']:.2%} | {ev['collisions']} |"
+            f"{ev['precision']:.2%} | {ev['recall']:.2%} | {ev['f1']:.2%} | "
+            f"{ev['collisions']} | {ev['auto_accept']} | {ev['auto_err']} |"
         )
 
     # Row-level flip audit: LOO (-OSM) vs E5 (Full TopoER + OSM/QSR)

@@ -25,7 +25,8 @@ district_alias: {}
 typo_alias:
   付: 附
 
-# 4. City / province prefixes to strip from local store names & addresses
+# 4. City / province prefixes & optional default geographic scope
+default_scope: ""
 region_prefixes: []
 
 # 5. Scoring weights

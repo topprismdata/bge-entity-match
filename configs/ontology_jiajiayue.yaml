@@ -42,6 +42,8 @@ typo_alias:
   富顺苑: 盛福苑
   付: 附
 
+default_scope: 烟台市
+
 region_prefixes:
   - 山东省
   - 烟台市

@@ -189,11 +189,16 @@ class AddressGraph:
         c_parsed: List[Dict[str, Any]],
         osm_topology_path: Optional[str] = None,
         strip_prefixes: Optional[List[str]] = None,
+        allow_unscoped_osm: bool = False,
     ):
         self.n_q = len(q_parsed)
         self.n_c = len(c_parsed)
         self.n_stores = self.n_q + self.n_c
         self.strip_prefixes = strip_prefixes or []
+        self.allow_unscoped_osm = allow_unscoped_osm
+        self.osm_scope: str = ""
+        self.osm_schema_version: str = ""
+        self.osm_ambiguity_abstentions: int = 0
 
         # 1. Extract & canonicalize spatially scoped anchor nodes (ntype, scope, val)
         raw_store_nodes: List[List[Tuple[str, str, str]]] = [
@@ -277,28 +282,67 @@ class AddressGraph:
         if osm_topology_path and Path(osm_topology_path).exists():
             self._inject_osm_topology(osm_topology_path)
 
+    def _scope_allows_osm(self, scope: str, topo_scope: str) -> bool:
+        """
+        R2-02 Topology Scope Binding Contract:
+          - Scoped OSM (e.g. '烟台市'):
+              * scope == topo_scope -> ALLOW
+              * scope == 'DEFAULT_SCOPE' -> ALLOW only if allow_unscoped_osm=True
+              * any other scope (e.g. '青岛市') -> BLOCK
+          - Unscoped OSM ('' or 'DEFAULT_SCOPE'):
+              * ALLOW only if allow_unscoped_osm=True or scope == 'DEFAULT_SCOPE'
+        """
+        if topo_scope and topo_scope != "DEFAULT_SCOPE":
+            if scope == topo_scope:
+                return True
+            if scope == "DEFAULT_SCOPE":
+                return self.allow_unscoped_osm
+            return False
+        return self.allow_unscoped_osm or (scope == "DEFAULT_SCOPE")
+
     def _inject_osm_topology(self, topo_path: str):
         """
         Enrich sparse Q x C similarity with degree-damped OSM spatial topology priors using
         scoped inverted indices (avoids O(n_q * n_c) all-pairs scan):
-          - Road_q intersects Road_c in OSM (bridges dual-frontage streets!)
-          - Road_q and Road_c bound the same urban street block
-          - Road_q borders AOI_c (or AOI_q borders Road_c) in OSM
-          - QSR spatial-compatibility evidence via directed OSM AOI edges (v1 & v2 schema)
-        Degree damping 1 / sqrt(deg(r1) * deg(r2)) suppresses long arterial hub roads.
+          - Enforces R2-02 scope binding contract (Query scope == Candidate scope == OSM scope)
+          - Uses R2-01 real OSM object IDs (ref_osm_id, tgt_osm_id) + local road context for
+            homonymous AOI disambiguation, abstaining on unresolved multi-instance ambiguity
         """
         with open(topo_path, "r", encoding="utf-8") as f:
             topo = json.load(f)
+        topo_scope = (topo.get("geographic_scope") or "").strip()
+        self.osm_scope = topo_scope
+        self.osm_schema_version = str(topo.get("schema_version", "1.0"))
+
         road_adj = {k: set(v) for k, v in topo.get("road_adj", {}).items()}
         road_same_block = {k: set(v) for k, v in topo.get("road_same_block", {}).items()}
         aoi_roads_raw = topo.get("aoi_roads", {})
         aoi_dir_raw = topo.get("aoi_dir_edges", {})
+        multi_inst_raw = topo.get("multi_instance_aois", {})
 
-        # Build canonical ref_stem -> list of (tgt_stem, dir, dist_bin) supporting both v1 (3-tuple) and v2 (5-tuple)
-        aoi_dir: Dict[str, List[Tuple[str, str, str]]] = {}
+        # Map entity_id -> set of bordering roads for local spatial disambiguation
+        entity_id_roads: Dict[str, set] = {}
+        for _nm, inst_list in multi_inst_raw.items():
+            for inst in inst_list:
+                eid = inst.get("entity_id", "")
+                if eid:
+                    entity_id_roads[eid] = set(inst.get("roads", []))
+
+        # Build canonical ref_stem -> list of (tgt_stem, dir, dist_bin, ref_osm_id, tgt_osm_id)
+        aoi_dir: Dict[str, List[Tuple[str, str, str, str, str]]] = {}
         for ref_k, nbrs in aoi_dir_raw.items():
             ref_c = _clean_aoi_node(ref_k, self.strip_prefixes)
-            items = [(_clean_aoi_node(item[0], self.strip_prefixes), item[1], item[2]) for item in nbrs if len(item) >= 3]
+            items = [
+                (
+                    _clean_aoi_node(item[0], self.strip_prefixes),
+                    item[1],
+                    item[2],
+                    item[3] if len(item) >= 5 else "",
+                    item[4] if len(item) >= 5 else "",
+                )
+                for item in nbrs
+                if len(item) >= 3
+            ]
             aoi_dir.setdefault(ref_k, []).extend(items)
             if ref_c and len(ref_c) >= 2 and ref_c != ref_k:
                 aoi_dir.setdefault(ref_c, []).extend(items)
@@ -321,18 +365,18 @@ class AddressGraph:
         scope_road_to_c: Dict[Tuple[str, str], List[int]] = defaultdict(list)
         scope_aoi_to_c: Dict[Tuple[str, str], List[int]] = defaultdict(list)
         scope_to_c_with_srels: Dict[str, List[int]] = defaultdict(list)
-        c_aois_by_idx: List[List[str]] = []
+        c_roads_by_idx: List[set] = []
         for ci in range(self.n_c):
-            c_aois = []
+            c_roads_set = set()
             c_scopes = set()
             for t, sc, v in self.c_nodes[ci]:
                 c_scopes.add(sc)
                 if t == "ROAD":
                     scope_road_to_c[(sc, v)].append(ci)
+                    c_roads_set.add(v)
                 elif t == "AOI":
                     scope_aoi_to_c[(sc, v)].append(ci)
-                    c_aois.append(v)
-            c_aois_by_idx.append(c_aois)
+            c_roads_by_idx.append(c_roads_set)
             if self.c_srels[ci]:
                 c_scopes.add(self.c_scopes[ci])
                 for sc in c_scopes:
@@ -344,17 +388,78 @@ class AddressGraph:
             if prev is None or sc_val > prev[0]:
                 best_map[ci] = (sc_val, ev_str)
 
+        # Helper for R2-01: resolve QSR edge list using real OSM entity IDs & local road context.
+        # Abstains (returns None) if multiple distinct OSM entity pairs match identically without disambiguation!
+        def _resolve_qsr_matches(
+            sr: Dict[str, str],
+            nbrs: List[Tuple[str, str, str, str, str]],
+            src_roads: set,
+            tgt_roads: set,
+            tgt_filter_fn,
+        ) -> Optional[Tuple[float, str]]:
+            matched_edges = []
+            for tgt_stem, d8, dbin, ref_eid, tgt_eid in nbrs:
+                if len(tgt_stem) < 2 or not tgt_filter_fn(tgt_stem):
+                    continue
+                sc_val, rel_label = 0.0, ""
+                if sr["rel"] == "CARDINAL" and sr["dir"] == d8:
+                    req_dist = sr.get("dist", "unspecified")
+                    if req_dist in ("unspecified", dbin):
+                        sc_val, rel_label = 0.42, f"{d8}/{dbin}"
+                elif sr["rel"] == "OPPOSITE" and dbin == "near":
+                    sc_val, rel_label = 0.36, "对面"
+                elif sr["rel"] == "ADJACENT" and dbin == "near":
+                    sc_val, rel_label = 0.34, "相邻"
+                if sc_val > 0.0:
+                    matched_edges.append((sc_val, rel_label, tgt_stem, ref_eid, tgt_eid))
+
+            if not matched_edges:
+                return None
+
+            # Check distinct OSM entity pairs when entity IDs are present
+            distinct_eid_pairs = {(m[3], m[4]) for m in matched_edges if m[3] or m[4]}
+            if len(distinct_eid_pairs) > 1:
+                # Try disambiguating using local road context of src (ref) or tgt (target)
+                disambiguated = []
+                for m in matched_edges:
+                    ref_r = entity_id_roads.get(m[3], set())
+                    tgt_r = entity_id_roads.get(m[4], set())
+                    src_ok = bool(src_roads and ref_r and (src_roads & ref_r))
+                    tgt_ok = bool(tgt_roads and tgt_r and (tgt_roads & tgt_r))
+                    if src_ok or tgt_ok:
+                        disambiguated.append(m)
+                dis_eids = {(m[3], m[4]) for m in disambiguated if m[3] or m[4]}
+                if len(dis_eids) == 1:
+                    matched_edges = disambiguated
+                else:
+                    # Unresolved homonymous spatial ambiguity -> abstain rather than guessing!
+                    self.osm_ambiguity_abstentions += 1
+                    return None
+
+            best = max(matched_edges, key=lambda x: x[0])
+            sc_val, rel_label, tgt_stem, ref_eid, tgt_eid = best
+            id_tag = f"[{ref_eid}->{tgt_eid}]" if (ref_eid and tgt_eid) else ""
+            ref_c = _clean_aoi_node(sr.get("ref", ""), self.strip_prefixes)
+            return sc_val, f"OSM方位兼容({tgt_stem}在{ref_c}{rel_label}{id_tag})"
+
         for qi in range(self.n_q):
             q_roads = [(sc, v) for t, sc, v in self.q_nodes[qi] if t == "ROAD"]
             q_aois = [(sc, v) for t, sc, v in self.q_nodes[qi] if t == "AOI"]
             q_scopes = {sc for _, sc, _ in self.q_nodes[qi]} | {self.q_scopes[qi]}
+            # R2-02: filter to scopes authorized for this OSM topology file
+            valid_scopes = {sc for sc in q_scopes if self._scope_allows_osm(sc, topo_scope)}
+            if not valid_scopes:
+                continue
             if not q_roads and not q_aois and not self.q_srels[qi]:
                 continue
 
+            q_road_set = {v for sc, v in q_roads if sc in valid_scopes}
             best_for_q: Dict[int, Tuple[float, str]] = {}
 
             # 1. Road <-> Road intersection & same-block hyperedge (via inverted index)
             for sc, qr in q_roads:
+                if sc not in valid_scopes:
+                    continue
                 adj_q = road_adj.get(qr)
                 if adj_q:
                     deg_q = max(1, len(adj_q))
@@ -393,6 +498,8 @@ class AddressGraph:
 
             # 2a. Query AOI borders Candidate Road
             for sc, qa in q_aois:
+                if sc not in valid_scopes:
+                    continue
                 for cr in aoi_roads.get(qa, ()):
                     c_hits = scope_road_to_c.get((sc, cr))
                     if c_hits:
@@ -400,53 +507,55 @@ class AddressGraph:
                         for ci in c_hits:
                             _update_best(best_for_q, ci, 0.40, ev)
 
-            # 3. Qualitative Spatial Reasoning (QSR) compatibility via OSM directed edges
+            # 3. Qualitative Spatial Reasoning (QSR) compatibility via OSM directed edges (with entity IDs)
             if self.q_srels[qi]:
                 for sr in self.q_srels[qi]:
                     ref_c = _clean_aoi_node(sr.get("ref", ""), self.strip_prefixes)
                     nbrs = aoi_dir.get(sr.get("ref", "")) or aoi_dir.get(ref_c)
                     if not nbrs:
                         continue
-                    for tgt_stem, d8, dbin in nbrs:
-                        if len(tgt_stem) < 2:
+                    # Gather candidate indices matching any target stem in valid_scopes
+                    cand_by_stem: Dict[str, List[int]] = {}
+                    for tgt_stem, _d8, _dbin, _reid, _teid in nbrs:
+                        if len(tgt_stem) < 2 or tgt_stem in cand_by_stem:
                             continue
-                        sc_val, ev_str = 0.0, ""
-                        if sr["rel"] == "CARDINAL" and sr["dir"] == d8:
-                            req_dist = sr.get("dist", "unspecified")
-                            if req_dist in ("unspecified", dbin):
-                                sc_val = 0.42
-                                ev_str = f"OSM方位兼容({tgt_stem}在{ref_c}{d8}/{dbin})"
-                        elif sr["rel"] == "OPPOSITE" and dbin == "near":
-                            sc_val = 0.36
-                            ev_str = f"OSM对面兼容({tgt_stem}对面{ref_c})"
-                        elif sr["rel"] == "ADJACENT" and dbin == "near":
-                            sc_val = 0.34
-                            ev_str = f"OSM相邻兼容({tgt_stem}邻{ref_c})"
-                        if sc_val > 0.0:
-                            for sc in q_scopes:
-                                for ci in scope_aoi_to_c.get((sc, tgt_stem), ()):
-                                    _update_best(best_for_q, ci, sc_val, ev_str)
+                        hits = []
+                        for sc in valid_scopes:
+                            hits.extend(scope_aoi_to_c.get((sc, tgt_stem), ()))
+                        if hits:
+                            cand_by_stem[tgt_stem] = hits
+                    for tgt_stem, c_hits in cand_by_stem.items():
+                        for ci in c_hits:
+                            res = _resolve_qsr_matches(
+                                sr,
+                                nbrs,
+                                q_road_set,
+                                c_roads_by_idx[ci],
+                                lambda s, target=tgt_stem: s == target,
+                            )
+                            if res is not None:
+                                _update_best(best_for_q, ci, res[0], res[1])
 
             # 3b. Reverse QSR: Candidate has spatial_rels pointing to Query AOIs
             if q_aois:
-                q_aoi_vals = [v for _, v in q_aois]
-                for sc in q_scopes:
-                    for ci in scope_to_c_with_srels.get(sc, ()):
-                        for sr in self.c_srels[ci]:
-                            ref_c = _clean_aoi_node(sr.get("ref", ""), self.strip_prefixes)
-                            nbrs = aoi_dir.get(sr.get("ref", "")) or aoi_dir.get(ref_c)
-                            if not nbrs:
-                                continue
-                            for tgt_stem, d8, dbin in nbrs:
-                                if any(tgt_stem == qa or (len(tgt_stem) >= 2 and tgt_stem in qa) for qa in q_aoi_vals):
-                                    if sr["rel"] == "CARDINAL" and sr["dir"] == d8:
-                                        req_dist = sr.get("dist", "unspecified")
-                                        if req_dist in ("unspecified", dbin):
-                                            _update_best(best_for_q, ci, 0.42, f"OSM方位兼容({tgt_stem}在{ref_c}{d8}/{dbin})")
-                                    elif sr["rel"] == "OPPOSITE" and dbin == "near":
-                                        _update_best(best_for_q, ci, 0.36, f"OSM对面兼容({tgt_stem}对面{ref_c})")
-                                    elif sr["rel"] == "ADJACENT" and dbin == "near":
-                                        _update_best(best_for_q, ci, 0.34, f"OSM相邻兼容({tgt_stem}邻{ref_c})")
+                q_aoi_vals = [v for sc, v in q_aois if sc in valid_scopes]
+                if q_aoi_vals:
+                    for sc in valid_scopes:
+                        for ci in scope_to_c_with_srels.get(sc, ()):
+                            for sr in self.c_srels[ci]:
+                                ref_c = _clean_aoi_node(sr.get("ref", ""), self.strip_prefixes)
+                                nbrs = aoi_dir.get(sr.get("ref", "")) or aoi_dir.get(ref_c)
+                                if not nbrs:
+                                    continue
+                                res = _resolve_qsr_matches(
+                                    sr,
+                                    nbrs,
+                                    c_roads_by_idx[ci],
+                                    q_road_set,
+                                    lambda s: any(s == qa or (len(s) >= 2 and s in qa) for qa in q_aoi_vals),
+                                )
+                                if res is not None:
+                                    _update_best(best_for_q, ci, res[0], res[1])
 
             for ci, (best_osm, best_ev) in best_for_q.items():
                 self.osm_scores[(qi, ci)] = best_osm

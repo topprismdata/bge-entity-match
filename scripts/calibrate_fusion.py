@@ -25,10 +25,11 @@ Usage:
       --output configs/calibrator.json
 """
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 import numpy as np
 import openpyxl
@@ -215,8 +216,39 @@ def conformal_fpr_threshold(
     return (None if inverted else q_hat), stats
 
 
-def validate_calibrator(calibrator: Dict[str, Any]) -> Tuple[bool, str]:
-    """Hard runtime gate before allowing Conformal SLA auto-acceptance in inference."""
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _extract_pair_keys(df: pd.DataFrame) -> Set[str]:
+    """Build canonical pair identity keys to detect train/cal leakage even across renamed files."""
+    keys: Set[str] = set()
+    has_ids = ("Query编码" in df.columns) and ("Candidate编码" in df.columns)
+    for idx, r in df.iterrows():
+        if has_ids:
+            qid = str(r.get("Query编码", "")).strip()
+            cid = str(r.get("Candidate编码", "")).strip()
+            if qid or cid:
+                keys.add(f"id:{qid}||{cid}")
+                continue
+        sig = "|".join(
+            str(r.get(c, "")).strip()
+            for c in ("Query门店名称", "Candidate门店名称", "Query地址", "Candidate地址", "槽位结构分", "综合匹配分")
+            if c in df.columns
+        )
+        keys.add(f"sig:{sig or idx}")
+    return keys
+
+
+def validate_calibrator(
+    calibrator: Dict[str, Any],
+    runtime_fingerprint: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str]:
+    """Hard fail-closed runtime gate before allowing CERTIFIED_ACCEPT in inference (R2-03)."""
     if not isinstance(calibrator, dict):
         return False, "Calibrator payload is not a valid JSON object."
     if not calibrator.get("conformal_sla_enabled", False):
@@ -224,6 +256,14 @@ def validate_calibrator(calibrator: Dict[str, Any]) -> Tuple[bool, str]:
     stats = calibrator.get("calibration_stats", {})
     if not stats.get("independent_cal_split", False):
         return False, "Calibration set was not an independent random split."
+    if int(stats.get("train_cal_overlap", 0)) > 0:
+        return False, f"Data leakage detected: train_cal_overlap={stats.get('train_cal_overlap')} > 0."
+    tr_hash = stats.get("train_file_sha256")
+    cal_hash = stats.get("cal_file_sha256")
+    if tr_hash and cal_hash and tr_hash == cal_hash:
+        return False, "Data leakage detected: train_file_sha256 equals cal_file_sha256."
+    if calibrator.get("feature_cols") and list(calibrator["feature_cols"]) != FEATURE_COLS:
+        return False, "Feature contract mismatch between calibrator and runtime."
     alpha = float(calibrator.get("alpha", 0.02))
     min_req = int(math.ceil(1.0 / alpha)) - 1
     n_neg = int(stats.get("n_neg_cal", 0))
@@ -233,14 +273,24 @@ def validate_calibrator(calibrator: Dict[str, Any]) -> Tuple[bool, str]:
     rej_th = calibrator.get("reject_th")
     if acc_th is None or rej_th is None or not (float(acc_th) > float(rej_th)):
         return False, f"Invalid or inverted thresholds: accept_th={acc_th}, reject_th={rej_th}."
+    if runtime_fingerprint is not None:
+        cal_fp = calibrator.get("pipeline_fingerprint")
+        if not isinstance(cal_fp, dict) or not cal_fp:
+            return False, "Calibrator missing required pipeline_fingerprint binding."
+        mismatches = []
+        for k, v in runtime_fingerprint.items():
+            if k in cal_fp and cal_fp[k] != v:
+                mismatches.append(f"{k}: cal={cal_fp[k]!r} vs runtime={v!r}")
+        if mismatches:
+            return False, "Pipeline fingerprint mismatch (" + "; ".join(mismatches) + ")."
     return True, "OK"
 
 
-def _load_labeled(path: str, label_col: str) -> Tuple[np.ndarray, np.ndarray]:
+def _load_labeled(path: str, label_col: str) -> Tuple[np.ndarray, np.ndarray, Set[str]]:
     p = Path(path)
     df = pd.read_csv(p) if p.suffix.lower() == ".csv" else pd.read_excel(p)
     valid = df[df[label_col].notna() & (df[label_col].astype(str).str.strip() != "")].copy()
-    return extract_feature_matrix(valid), valid[label_col].astype(int).values
+    return extract_feature_matrix(valid), valid[label_col].astype(int).values, _extract_pair_keys(valid)
 
 
 def fit_and_save_calibrator(
@@ -249,14 +299,22 @@ def fit_and_save_calibrator(
     out_json: str,
     alpha: float = 0.02,
     label_col: str = "人工判定(1匹配/0不匹配)",
+    pipeline_fingerprint: Optional[Dict[str, Any]] = None,
 ):
     """
     Strictly separate model training (train_path) and Conformal calibration (cal_path).
     Standardization stats (mean, std) and logistic weights (w, b) are fit ONLY on train_path,
     then frozen and evaluated on the independent cal_path.
+    Verifies file SHA-256 and pair-key disjointness (fail-closed on any leakage).
     """
-    X_tr, y_tr = _load_labeled(train_path, label_col)
-    X_cal, y_cal = _load_labeled(cal_path, label_col)
+    tr_hash = _sha256_file(train_path)
+    cal_hash = _sha256_file(cal_path)
+    same_file = (Path(train_path).resolve() == Path(cal_path).resolve()) or (tr_hash == cal_hash)
+
+    X_tr, y_tr, tr_keys = _load_labeled(train_path, label_col)
+    X_cal, y_cal, cal_keys = _load_labeled(cal_path, label_col)
+    overlap_count = len(tr_keys & cal_keys)
+    is_independent = (not same_file) and (overlap_count == 0)
 
     mean = X_tr.mean(axis=0)
     std = X_tr.std(axis=0)
@@ -267,12 +325,23 @@ def fit_and_save_calibrator(
 
     w, b = fit_logistic_l2(X_tr_s, y_tr, l2=1.5)
     cal_probs = _sigmoid(X_cal_s @ w + b)
-    accept_th, stats = conformal_fpr_threshold(cal_probs, y_cal, alpha=alpha, independent_cal_split=True)
+    accept_th, stats = conformal_fpr_threshold(
+        cal_probs, y_cal, alpha=alpha, independent_cal_split=is_independent
+    )
+    stats["train_file_sha256"] = tr_hash
+    stats["cal_file_sha256"] = cal_hash
+    stats["train_cal_overlap"] = overlap_count
+    if not is_independent:
+        stats["reason"] = (
+            f"Train/calibration split is NOT independent (same_file={same_file}, "
+            f"train_cal_overlap={overlap_count}); Conformal SLA disabled."
+        )
 
     payload = {
-        "schema_version": "2.0",
+        "schema_version": "2.1",
         "conformal_sla_enabled": stats["conformal_sla_enabled"],
         "feature_cols": FEATURE_COLS,
+        "pipeline_fingerprint": pipeline_fingerprint or {},
         "mean": mean.tolist(),
         "std": std.tolist(),
         "weights": w.tolist(),

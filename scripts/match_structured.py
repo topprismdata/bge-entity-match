@@ -25,6 +25,7 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -36,10 +37,6 @@ import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import pandas as pd
-from scipy.optimize import linear_sum_assignment
-import torch
-import torch.nn.functional as F
-from transformers import AutoModel, AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from address_graph import AddressGraph
@@ -82,6 +79,10 @@ def encode_bge(
     model_name: str = "BAAI/bge-large-zh-v1.5",
     batch_size: int = 32,
 ) -> np.ndarray:
+    import torch
+    import torch.nn.functional as F
+    from transformers import AutoModel, AutoTokenizer
+
     device = (
         "cuda" if torch.cuda.is_available()
         else ("mps" if torch.backends.mps.is_available() else "cpu")
@@ -172,7 +173,8 @@ def parse_dataframe(
     for idx, row in df.iterrows():
         dist = normalize_district(row.get(dist_col, ""), ontology) if dist_col and dist_col in df.columns else ""
         city_val = normalize_common(row.get(city_col, ""), ontology) if city_col and city_col in df.columns else ""
-        scope = city_val or "DEFAULT_SCOPE"
+        default_sc = str(ontology.get("default_scope", "") or "").strip()
+        scope = city_val or default_sc or "DEFAULT_SCOPE"
         n1 = parse_store_name(row.get(name_col, ""), ontology, known_districts)
         n2 = parse_store_name(row.get(name2_col, ""), ontology, known_districts) if name2_col and name2_col in df.columns else {"subbrand": "", "branch_loc": "", "branch_seq": ""}
         a1 = addr_parser.parse(row.get(addr_col, ""))
@@ -271,12 +273,9 @@ def run_pipeline(args):
     c_full_embs = all_embs[n_q : n_q + n_c]
     q_addr_embs = all_embs[n_q + n_c : 2 * n_q + n_c]
     c_addr_embs = all_embs[2 * n_q + n_c :]
-    sim_full = np.dot(q_full_embs, c_full_embs.T)
-    sim_addr = np.dot(q_addr_embs, c_addr_embs.T)
 
-    # Stage 2.5: Geocoding-free Heterogeneous Address Graph (IDF-weighted 2-hop + 4-hop propagation)
+    # Stage 2.5: Sparse Geocoding-Free Heterogeneous Address Graph (NO dense Q x C matrix!)
     addr_graph = None
-    graph_sim = np.zeros((n_q, n_c), dtype=np.float64)
     if not args.no_graph:
         t_g = time.time()
         strip_prefixes = list(ontology.get("region_prefixes", [])) + known_dist_list
@@ -285,54 +284,69 @@ def run_pipeline(args):
             c_parsed,
             osm_topology_path=args.osm_topology,
             strip_prefixes=strip_prefixes,
+            allow_unscoped_osm=args.allow_unscoped_osm,
         )
-        graph_sim = addr_graph.get_similarity_matrix()
         osm_hits = len(addr_graph.osm_evidence) if args.osm_topology else 0
         print(
-            f"[2.5/5] Built AddressGraph ({len(addr_graph.anchor_to_idx)} anchor nodes, "
-            f"OSM bridged pairs={osm_hits}) in {time.time() - t_g:.2f}s",
+            f"[2.5/5] Built sparse AddressGraph ({len(addr_graph.anchor_to_idx)} anchor nodes, "
+            f"OSM scope={addr_graph.osm_scope or 'NONE'}, bridged pairs={osm_hits}, "
+            f"ambiguity abstentions={addr_graph.osm_ambiguity_abstentions}) in {time.time() - t_g:.2f}s",
             file=sys.stderr,
         )
 
-    # Stage 3: Soft district pre-filter recall + AddressGraph + slot-anchored recall
+    # Stage 3: Soft multi-path recall -> Sparse Candidate Edge Set E subset of Q x C
     dist_to_cidx: Dict[str, List[int]] = {}
     for ci, cp in enumerate(c_parsed):
         dist_to_cidx.setdefault(cp["dist"], []).append(ci)
 
-    recall_score = 0.50 * sim_full + 0.35 * sim_addr + 0.15 * graph_sim
+    # Inverted index over candidate AOI/branch_loc tokens for fast slot recall
+    c_lm_list = [cp["aois"] + cp["branch_locs"] for cp in c_parsed]
 
-    pairs_full = []
-    pairs_addr = []
     pair_meta = []
+    bge_full_edges: Dict[tuple, float] = {}
+    bge_addr_edges: Dict[tuple, float] = {}
+    graph_edges: Dict[tuple, float] = {}
+
     for qi in range(n_q):
+        # Compute 1 x n_c BGE scores for query qi on the fly (never materialize n_q x n_c dense matrix!)
+        sf_row = np.dot(c_full_embs, q_full_embs[qi])
+        sa_row = np.dot(c_addr_embs, q_addr_embs[qi])
+        rec_row = 0.50 * sf_row + 0.35 * sa_row
+        if addr_graph is not None:
+            g_row = addr_graph.sim_csr.getrow(qi)
+            for ci_idx, g_val in zip(g_row.indices, g_row.data):
+                rec_row[int(ci_idx)] += 0.15 * float(g_val)
+            for ci_idx, osm_v in addr_graph.osm_scores_by_q.get(qi, {}).items():
+                rec_row[int(ci_idx)] += 0.15 * 0.45 * float(osm_v)
+
         q_dist = q_parsed[qi]["dist"]
         same_dist_list = dist_to_cidx.get(q_dist, [])
-        same_dist_top = sorted(same_dist_list, key=lambda ci: -recall_score[qi, ci])[: args.topk_district]
-        global_top = np.argsort(-recall_score[qi])[: args.topk_global].tolist()
+        same_dist_top = sorted(same_dist_list, key=lambda ci: -rec_row[ci])[: args.topk_district]
+        global_top = np.argsort(-rec_row)[: args.topk_global].tolist()
         graph_top = addr_graph.topk_candidates(qi, k=8) if addr_graph is not None else []
-        # Also recall any candidate with strong AOI/landmark overlap globally (catches mislabeled districts)
         slot_top = []
         q_lms = set(q_parsed[qi]["aois"] + q_parsed[qi]["branch_locs"])
         if q_lms:
             for ci in range(n_c):
-                c_lms = c_parsed[ci]["aois"] + c_parsed[ci]["branch_locs"]
                 if any(
                     (len(ql) >= 2 and len(cl) >= 2 and (ql in cl or cl in ql))
-                    for ql in q_lms for cl in c_lms
+                    for ql in q_lms for cl in c_lm_list[ci]
                 ):
                     slot_top.append(ci)
         cand_pool = sorted(set(same_dist_top) | set(global_top) | set(graph_top) | set(slot_top))
         same_dist_set = set(same_dist_list)
         for ci in cand_pool:
-            pairs_full.append((q_parsed[qi]["full_txt"], c_parsed[ci]["full_txt"]))
-            pairs_addr.append((q_parsed[qi]["pure_addr_txt"], c_parsed[ci]["pure_addr_txt"]))
+            bge_full_edges[(qi, ci)] = float(sf_row[ci])
+            bge_addr_edges[(qi, ci)] = float(sa_row[ci])
+            graph_edges[(qi, ci)] = addr_graph.pair_score(qi, ci) if addr_graph is not None else 0.0
             pair_meta.append((qi, ci, ci in same_dist_set))
 
-    # Stage 3: Pre-compute slot scores + fast BGE/Slot/Graph fusion (used for fast mode & cascade gating)
-    print("[3/5] Computing slot alignment & fast fusion scores...", file=sys.stderr)
-    slot_mat = np.zeros((n_q, n_c), dtype=np.float64)
+    # Stage 3b: Sparse Edge-Level Slot Alignment & Fast Fusion (O(|E|))
+    print(f"[3/5] Computing slot alignment & fast fusion over |E|={len(pair_meta)} sparse edges...", file=sys.stderr)
+    slot_edges: Dict[tuple, float] = {}
     ev_map: Dict[tuple, str] = {}
-    fast_mat = np.full((n_q, n_c), -1.0, dtype=np.float64)
+    fast_edges: Dict[tuple, float] = {}
+    fused_edges: Dict[int, Dict[int, float]] = {}
 
     w_f_sl = float(weights.get("fast_slot", 0.45))
     w_f_bf = float(weights.get("fast_bge_full", 0.30))
@@ -347,22 +361,22 @@ def run_pipeline(args):
     pair_by_q: Dict[int, List[tuple]] = {}
     for qi, ci, same_dist in pair_meta:
         sl_s, ev = compute_slot_alignment(q_parsed[qi], c_parsed[ci])
-        slot_mat[qi, ci] = sl_s
+        slot_edges[(qi, ci)] = sl_s
         ev_map[(qi, ci)] = ev
-        g_s = float(graph_sim[qi, ci])
-        base = w_f_sl * sl_s + w_f_bf * max(0.0, sim_full[qi, ci]) + w_f_ba * max(0.0, sim_addr[qi, ci])
+        g_s = graph_edges[(qi, ci)]
+        base = w_f_sl * sl_s + w_f_bf * max(0.0, bge_full_edges[(qi, ci)]) + w_f_ba * max(0.0, bge_addr_edges[(qi, ci)])
         f_sc = base if args.no_graph else min(1.0, base + w_f_gr * g_s)
         if same_dist:
             f_sc += w_db
-        fast_mat[qi, ci] = f_sc
+        fast_edges[(qi, ci)] = f_sc
+        fused_edges.setdefault(qi, {})[ci] = f_sc
         pair_by_q.setdefault(qi, []).append((ci, same_dist, f_sc))
 
-    # Stage 4: Cascaded / Full CrossEncoder Reranking
+    # Stage 4: Cascaded / Full CrossEncoder Reranking over Sparse Edges
     rerank_mode = "off" if args.no_reranker else args.rerank_mode
-    ce_full_mat = np.zeros((n_q, n_c), dtype=np.float64)
-    ce_addr_mat = np.zeros((n_q, n_c), dtype=np.float64)
+    ce_full_edges: Dict[tuple, float] = {}
+    ce_addr_edges: Dict[tuple, float] = {}
     reranked_q_set = set()
-    fused_mat = fast_mat.copy()
 
     if rerank_mode in ("cascade", "full"):
         rerank_pairs_full = []
@@ -374,7 +388,6 @@ def run_pipeline(args):
                 continue
             top1_ci, top1_same, top1_sc = cands[0]
             top2_sc = cands[1][2] if len(cands) > 1 else 0.0
-            # In cascade mode, skip CrossEncoder when fast_score is already high-confidence & unambiguous
             if rerank_mode == "cascade" and top1_same and top1_sc >= high_th and (top1_sc - top2_sc) >= 0.08:
                 continue
             reranked_q_set.add(qi)
@@ -391,6 +404,7 @@ def run_pipeline(args):
                 f"for {len(reranked_q_set)}/{n_q} gray-zone queries...",
                 file=sys.stderr,
             )
+            import torch
             from sentence_transformers import CrossEncoder
 
             device = (
@@ -407,20 +421,17 @@ def run_pipeline(args):
             ce_a = np.array(reranker.predict(rerank_pairs_addr, batch_size=32, show_progress_bar=False), dtype=np.float64)
             print(f"[4/5] CrossEncoder done in {time.time() - t_ce:.1f}s", file=sys.stderr)
             for (qi, ci, same_dist), f_s, a_s in zip(rerank_meta, ce_f, ce_a):
-                ce_full_mat[qi, ci] = f_s
-                ce_addr_mat[qi, ci] = a_s
-                # Scale-consistent residual fusion with fast_score:
-                # preserves slot+graph anchor strength on dual-frontage stores while letting
-                # CrossEncoder sharpen semantic discrimination in the gray zone.
-                ce_blend = ce_full_share * f_s + ce_addr_share * a_s
-                sc = (1.0 - ce_res_alpha) * fast_mat[qi, ci] + ce_res_alpha * ce_blend
-                fused_mat[qi, ci] = min(1.0, sc)
+                ce_full_edges[(qi, ci)] = float(f_s)
+                ce_addr_edges[(qi, ci)] = float(a_s)
+                ce_blend = ce_full_share * float(f_s) + ce_addr_share * float(a_s)
+                sc = (1.0 - ce_res_alpha) * fast_edges[(qi, ci)] + ce_res_alpha * ce_blend
+                fused_edges[qi][ci] = min(1.0, sc)
         else:
             print("[4/5] All queries passed fast high-confidence gate; CrossEncoder skipped.", file=sys.stderr)
     else:
         print("[4/5] CrossEncoder disabled (--no-reranker / --rerank-mode off).", file=sys.stderr)
 
-    # Preserve exact duplicate query IDs so Hungarian doesn't force duplicate onto wrong candidate
+    # Preserve exact duplicate query IDs so 1-to-1 doesn't force duplicate onto wrong candidate
     q_ids = [p["id"] for p in q_parsed]
     seen_q = {}
     is_q_dup = []
@@ -437,17 +448,28 @@ def run_pipeline(args):
     unmatch_th = float(args.unmatch_th if args.unmatch_th is not None else thresholds.get("unmatched", 0.56))
     high_th = float(thresholds.get("high_confidence", 0.78))
 
-    assigned = solve_assignment(fused_mat, unique_q_idx, unmatch_th, mode=args.solver)
+    assigned = solve_assignment(fused_edges, unique_q_idx, unmatch_th, mode=args.solver)
     for qi in range(n_q):
         if is_q_dup[qi]:
             assigned[qi] = assigned[seen_q[q_ids[qi]]]
+
+    # Build runtime pipeline fingerprint for R2-03 fail-closed calibrator binding
+    ont_hash = hashlib.sha256(json.dumps(ontology, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+    runtime_fp = {
+        "model": args.model,
+        "reranker": args.reranker if rerank_mode != "off" else "off",
+        "rerank_mode": rerank_mode,
+        "solver": args.solver,
+        "ontology_hash": ont_hash,
+        "osm_scope": addr_graph.osm_scope if addr_graph is not None else "",
+    }
 
     # Optional calibrated meta-fusion & Split Conformal Prediction SLA thresholds
     calibrator = None
     if args.calibrator and Path(args.calibrator).exists():
         with open(args.calibrator, "r", encoding="utf-8") as f:
             raw_cal = json.load(f)
-        is_valid_cal, cal_reason = validate_calibrator(raw_cal)
+        is_valid_cal, cal_reason = validate_calibrator(raw_cal, runtime_fingerprint=runtime_fp)
         if is_valid_cal:
             calibrator = raw_cal
             print(
@@ -459,41 +481,43 @@ def run_pipeline(args):
         else:
             print(
                 f"[Calibrator REJECTED] {args.calibrator} failed statistical validity gate; "
-                f"disabling Conformal SLA auto-acceptance and falling back to heuristic routing. "
+                f"disabling CERTIFIED_ACCEPT and falling back to HEURISTIC_ACCEPT (no SLA). "
                 f"Reason: {cal_reason}",
                 file=sys.stderr,
             )
 
-    # Stage 5: Build side-by-side output workbook
+    # Stage 5: Build side-by-side output workbook (with explicit risk-state separation & N:1 safe reverse view)
     print(f"[5/5] Exporting side-by-side workbook to {args.output}...", file=sys.stderr)
     records = []
     for qi in range(n_q):
         qp = q_parsed[qi]
         ci = assigned[qi]
-        # Top-2 unconstrained for alt candidate hint & margin feature
-        sorted_c = np.argsort(-fused_mat[qi])
-        best_ci = int(sorted_c[0])
-        second_ci = int(sorted_c[1]) if len(sorted_c) > 1 else best_ci
-        margin_val = max(0.0, float(fused_mat[qi, best_ci] - fused_mat[qi, second_ci])) if fused_mat[qi, best_ci] > 0 else 0.0
+        q_cands = sorted(fused_edges.get(qi, {}).items(), key=lambda kv: -kv[1])
+        best_ci = q_cands[0][0] if q_cands else None
+        best_sc = q_cands[0][1] if q_cands else -1.0
+        second_ci = q_cands[1][0] if len(q_cands) > 1 else best_ci
+        second_sc = q_cands[1][1] if len(q_cands) > 1 else 0.0
+        margin_val = max(0.0, float(best_sc - second_sc)) if (best_ci is not None and best_sc > 0) else 0.0
 
         if ci is None:
-            cp_ref = c_parsed[best_ci]
-            alt_str = f"{cp_ref['id']} {cp_ref['raw_name']} ({cp_ref['raw_addr']})" if fused_mat[qi, best_ci] > 0 else ""
+            cp_ref = c_parsed[best_ci] if best_ci is not None else None
+            alt_str = f"{cp_ref['id']} {cp_ref['raw_name']} ({cp_ref['raw_addr']})" if (cp_ref is not None and best_sc > 0) else ""
             cal_prob = ""
-            if calibrator is not None and fused_mat[qi, best_ci] > 0:
+            if calibrator is not None and best_ci is not None and best_sc > 0:
                 same_ref = 1.0 if (qp["dist"] == cp_ref["dist"]) else 0.0
                 fvec = np.array([
-                    float(slot_mat[qi, best_ci]),
-                    float(graph_sim[qi, best_ci]),
-                    float(sim_full[qi, best_ci]),
-                    float(sim_addr[qi, best_ci]),
-                    float(ce_full_mat[qi, best_ci]),
+                    float(slot_edges.get((qi, best_ci), 0.0)),
+                    float(graph_edges.get((qi, best_ci), 0.0)),
+                    float(bge_full_edges.get((qi, best_ci), 0.0)),
+                    float(bge_addr_edges.get((qi, best_ci), 0.0)),
+                    float(ce_full_edges.get((qi, best_ci), 0.0)),
                     same_ref,
                     margin_val,
                 ], dtype=np.float64)
                 cal_prob = round(predict_calibrated_prob(calibrator, fvec), 4)
             records.append({
                 "匹配状态": "未匹配",
+                "风险决策状态": "REJECTED",
                 "Query门店名称": qp["raw_name"],
                 "Candidate门店名称": "",
                 "Query辅助名称": qp["raw_name2"],
@@ -507,13 +531,13 @@ def run_pipeline(args):
                 "Candidate区县": "",
                 "Query要素拆分": format_parsed_summary(qp),
                 "Candidate要素拆分": "",
-                "综合匹配分": round(float(fused_mat[qi, best_ci]), 4) if fused_mat[qi, best_ci] > 0 else "",
+                "综合匹配分": round(float(best_sc), 4) if best_sc > 0 else "",
                 "校准概率": cal_prob,
-                "槽位结构分": round(float(slot_mat[qi, best_ci]), 4),
-                "图结构分": round(float(graph_sim[qi, best_ci]), 4) if not args.no_graph else "",
-                "BGE全文本分": round(float(sim_full[qi, best_ci]), 4),
-                "BGE纯地址分": round(float(sim_addr[qi, best_ci]), 4),
-                "CE全文本分": round(float(ce_full_mat[qi, best_ci]), 4) if rerank_mode != "off" else "",
+                "槽位结构分": round(float(slot_edges.get((qi, best_ci), 0.0)), 4) if best_ci is not None else "",
+                "图结构分": round(float(graph_edges.get((qi, best_ci), 0.0)), 4) if (not args.no_graph and best_ci is not None) else "",
+                "BGE全文本分": round(float(bge_full_edges.get((qi, best_ci), 0.0)), 4) if best_ci is not None else "",
+                "BGE纯地址分": round(float(bge_addr_edges.get((qi, best_ci), 0.0)), 4) if best_ci is not None else "",
+                "CE全文本分": round(float(ce_full_edges.get((qi, best_ci), 0.0)), 4) if (rerank_mode != "off" and best_ci is not None) else "",
                 "Top1_Top2分差": round(margin_val, 4),
                 "Query行号": qp["orig_row"],
                 "Query编码": qp["id"],
@@ -522,8 +546,12 @@ def run_pipeline(args):
             })
         else:
             cp = c_parsed[ci]
-            sc = float(fused_mat[qi, ci])
-            sl = float(slot_mat[qi, ci])
+            sc = float(fused_edges[qi][ci])
+            sl = float(slot_edges.get((qi, ci), 0.0))
+            gr = float(graph_edges.get((qi, ci), 0.0))
+            bf = float(bge_full_edges.get((qi, ci), 0.0))
+            ba = float(bge_addr_edges.get((qi, ci), 0.0))
+            cf = float(ce_full_edges.get((qi, ci), 0.0))
             same_d = (qp["dist"] == cp["dist"]) or (not qp["dist"]) or (not cp["dist"])
             ev = ev_map.get((qi, ci), "")
             if addr_graph is not None and (qi, ci) in addr_graph.osm_evidence:
@@ -539,42 +567,41 @@ def run_pipeline(args):
 
             cal_prob = ""
             if calibrator is not None:
-                fvec = np.array([
-                    sl,
-                    float(graph_sim[qi, ci]),
-                    float(sim_full[qi, ci]),
-                    float(sim_addr[qi, ci]),
-                    float(ce_full_mat[qi, ci]),
-                    1.0 if same_d else 0.0,
-                    margin_val,
-                ], dtype=np.float64)
+                fvec = np.array([sl, gr, bf, ba, cf, 1.0 if same_d else 0.0, margin_val], dtype=np.float64)
                 p_cal = predict_calibrated_prob(calibrator, fvec)
                 cal_prob = round(p_cal, 4)
-                # Strict '>' acceptance rule ensures tie-safe finite-sample Split Conformal validity
                 if p_cal > float(calibrator["conformal_accept_th"]) and same_d:
                     status = "高置信匹配"
+                    risk_state = "CERTIFIED_ACCEPT"
                 elif p_cal < float(calibrator.get("reject_th", 0.35)):
                     status = "未匹配"
+                    risk_state = "REJECTED"
                     note_parts.append(f"Conformal校准概率({cal_prob})低于拒识阈值")
                 else:
                     status = "中置信待复核"
+                    risk_state = "REVIEW_REQUIRED"
             else:
                 if same_d and (sc >= high_th or (sl >= 0.45 and sc >= unmatch_th + 0.12)):
                     status = "高置信匹配"
+                    risk_state = "HEURISTIC_ACCEPT"
                 else:
                     status = "中置信待复核"
+                    risk_state = "REVIEW_REQUIRED"
 
             alt_ci = best_ci if best_ci != ci else second_ci
+            alt_sc = fused_edges.get(qi, {}).get(alt_ci, -1.0) if alt_ci is not None else -1.0
             alt_str = ""
-            if fused_mat[qi, alt_ci] >= unmatch_th and (fused_mat[qi, ci] - fused_mat[qi, alt_ci]) < 0.08:
+            if alt_ci is not None and alt_ci != ci and alt_sc >= unmatch_th and (sc - alt_sc) < 0.08:
                 cp_alt = c_parsed[alt_ci]
                 alt_str = f"{cp_alt['id']} {cp_alt['raw_name']} ({cp_alt['raw_addr']})"
                 if status == "高置信匹配":
                     status = "中置信待复核"
+                    risk_state = "REVIEW_REQUIRED"
                 note_parts.append("存在相近备选候选，建议核对")
 
             records.append({
                 "匹配状态": status,
+                "风险决策状态": risk_state,
                 "Query门店名称": qp["raw_name"],
                 "Candidate门店名称": cp["raw_name"],
                 "Query辅助名称": qp["raw_name2"],
@@ -591,10 +618,10 @@ def run_pipeline(args):
                 "综合匹配分": round(sc, 4),
                 "校准概率": cal_prob,
                 "槽位结构分": round(sl, 4),
-                "图结构分": round(float(graph_sim[qi, ci]), 4) if not args.no_graph else "",
-                "BGE全文本分": round(float(sim_full[qi, ci]), 4),
-                "BGE纯地址分": round(float(sim_addr[qi, ci]), 4),
-                "CE全文本分": round(float(ce_full_mat[qi, ci]), 4) if rerank_mode != "off" else "",
+                "图结构分": round(gr, 4) if not args.no_graph else "",
+                "BGE全文本分": round(bf, 4),
+                "BGE纯地址分": round(ba, 4),
+                "CE全文本分": round(cf, 4) if rerank_mode != "off" else "",
                 "Top1_Top2分差": round(margin_val, 4),
                 "Query行号": qp["orig_row"],
                 "Query编码": qp["id"],
@@ -605,25 +632,29 @@ def run_pipeline(args):
     df_match = pd.DataFrame(records)
     df_review = df_match[(df_match["匹配状态"] != "高置信匹配") | (df_match["复核说明"] != "")].copy()
 
-    # Reverse coverage view for candidates
+    # Reverse coverage view for candidates (R2-05: supports both 1:1 and N:1 many_to_one safely!)
     valid_m = df_match[(df_match["Candidate编码"] != "") & (~df_match["复核说明"].str.contains("Query重复编码行", na=False))]
-    c_to_q = valid_m.set_index("Candidate编码").to_dict("index")
+    c_to_q_groups: Dict[str, List[dict]] = {}
+    for _, mrow in valid_m.iterrows():
+        c_to_q_groups.setdefault(str(mrow["Candidate编码"]), []).append(mrow.to_dict())
+
     rev_rows = []
     for _, row in c_df_raw.iterrows():
         cid = row["_norm_id"]
-        m = c_to_q.get(cid)
+        mlist = c_to_q_groups.get(cid, [])
         rev_rows.append({
-            "匹配状态": m["匹配状态"] if m else "未匹配",
+            "匹配状态": mlist[0]["匹配状态"] if len(mlist) == 1 else (f"多对一匹配({len(mlist)}条)" if mlist else "未匹配"),
+            "匹配Query数": len(mlist),
             "Candidate门店名称": "" if pd.isna(row.get(args.c_name)) else row.get(args.c_name),
-            "对应Query门店名称": m["Query门店名称"] if m else "",
+            "对应Query门店名称": " ; ".join(str(m["Query门店名称"]) for m in mlist),
             "Candidate地址": "" if pd.isna(row.get(args.c_addr)) else row.get(args.c_addr),
-            "对应Query地址": m["Query地址"] if m else "",
+            "对应Query地址": " ; ".join(str(m["Query地址"]) for m in mlist),
             "Candidate区县": normalize_district(row.get(args.c_district, ""), ontology) if args.c_district and args.c_district in c_df_raw.columns else "",
-            "对应Query区县": m["Query区县"] if m else "",
-            "结构化槽位命中证据": m["结构化槽位命中证据"] if m else "",
+            "对应Query区县": " ; ".join(dict.fromkeys(str(m["Query区县"]) for m in mlist if m["Query区县"])),
+            "结构化槽位命中证据": " ; ".join(str(m["结构化槽位命中证据"]) for m in mlist if m["结构化槽位命中证据"]),
             "Candidate行号": int(row["_orig_row"]),
             "Candidate编码": cid,
-            "对应Query编码": m["Query编码"] if m else "",
+            "对应Query编码": " ; ".join(str(m["Query编码"]) for m in mlist),
         })
     df_rev = pd.DataFrame(rev_rows)
 
@@ -636,19 +667,21 @@ def run_pipeline(args):
         # 1. Summary
         ws_sum = wb.active
         ws_sum.title = "匹配总览"
-        n_high = int((df_match["匹配状态"] == "高置信匹配").sum())
-        n_mid = int((df_match["匹配状态"] == "中置信待复核").sum())
-        n_none = int((df_match["匹配状态"] == "未匹配").sum())
-        n_matched = n_high + n_mid
+        n_cert = int((df_match["风险决策状态"] == "CERTIFIED_ACCEPT").sum())
+        n_heur = int((df_match["风险决策状态"] == "HEURISTIC_ACCEPT").sum())
+        n_mid = int((df_match["风险决策状态"] == "REVIEW_REQUIRED").sum())
+        n_none = int((df_match["风险决策状态"] == "REJECTED").sum())
+        n_matched = n_cert + n_heur + n_mid
         sum_rows = [
             ("指标", "数值", "说明"),
             ("Query总行数", len(df_match), f"含重复编码行 {sum(is_q_dup)} 条"),
             ("Candidate总行数", len(c_df_raw), f"去重后独立实体 {len(c_df)} 条"),
-            ("成功匹配行数", n_matched, f"匹配率 {n_matched / max(1, len(df_match)):.1%}"),
-            ("  ├─ 高置信匹配", n_high, "槽位与语义高一致，可直接放行"),
-            ("  └─ 中置信待复核", n_mid, "含跨区县、相近备选或分数偏低，详见待复核清单"),
-            ("未匹配行数", n_none, f"未达到匹配阈值 ({unmatch_th})"),
-            ("运行耗时", f"{time.time() - t0:.1f}s", f"BGE={args.model}, Reranker={'OFF' if args.no_reranker else args.reranker}"),
+            ("成功匹配行数", n_matched, f"匹配率 {n_matched / max(1, len(df_match)):.1%} | Solver={args.solver}"),
+            ("  ├─ CERTIFIED_ACCEPT (统计认证放行)", n_cert, "通过独立校准 Split-Conformal 硬门控（含 Type-I FPR 统计边界）"),
+            ("  ├─ HEURISTIC_ACCEPT (启发式高置信)", n_heur, "启发式高分，不含统计 SLA 保证；需独立校准集方可升级为 CERTIFIED_ACCEPT"),
+            ("  └─ REVIEW_REQUIRED (人工待复核)", n_mid, "含跨区县、相近备选或分数偏低，详见待复核清单"),
+            ("REJECTED (未匹配行数)", n_none, f"未达到匹配阈值 ({unmatch_th})"),
+            ("运行耗时", f"{time.time() - t0:.1f}s", f"BGE={args.model}, Reranker={'OFF' if args.no_reranker else args.reranker}, |E|={len(pair_meta)}"),
         ]
         for r in sum_rows:
             ws_sum.append(list(r))
@@ -734,6 +767,8 @@ def main():
     ap.add_argument("--no-reranker", action="store_true", help="Alias for --rerank-mode off")
     ap.add_argument("--no-graph", action="store_true", help="Disable geocoding-free AddressGraph")
     ap.add_argument("--osm-topology", default=None, help="Optional OSM topology JSON (from build_osm_topology.py)")
+    ap.add_argument("--allow-unscoped-osm", action="store_true",
+                    help="Explicitly authorize using a scoped OSM file on DEFAULT_SCOPE records")
     ap.add_argument("--use-mgeo", action="store_true", help="Enable ModelScope MGeo GeoETA if installed")
     ap.add_argument("--topk-district", type=int, default=10)
     ap.add_argument("--topk-global", type=int, default=10)
