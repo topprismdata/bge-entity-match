@@ -168,10 +168,12 @@ topo-er/
 │   ├── paper_draft_pathA.md         # 顶会论文大纲与多城市实验执行手册
 │   └── paper_v1_draft.md            # 完整英文论文初稿（评审整改版 v2.1）
 └── scripts/
-    ├── build_osm_topology.py        # 离线 OSM (.osm.pbf) 路网交叉与 AOI 临街拓扑抽取器
+    ├── build_osm_topology.py        # 离线 OSM (.osm.pbf) v2.0 空间拓扑抽取器（保留真实 OSM ID 与多边形轮廓）
     ├── parse_entity.py              # 三段式门店名 + 中文地址要素解析（含拼音同音与可选 MGeo）
-    ├── address_graph.py             # 免地理编码规范地址图（IDF 2-hop/4-hop 稀疏传播）
+    ├── address_graph.py             # 稀疏 CSR 地理作用域规范地址图（IDF 2-hop/4-hop + 倒排索引 OSM）
+    ├── inference_solver.py          # 解耦约束推断求解器（one_to_one / many_to_one / threshold）
     ├── match_structured.py          # v2.5 端到端结构化匹配与并排对比 Excel 导出
+    ├── run_ablation.py              # 控制变量单模块消融评估脚本（E0–E5 与 Leave-One-Out）
     ├── calibrate_fusion.py          # 主动学习队列导出 & Split Conformal 校准器
     ├── match.py                     # 经典一次性匹配
     ├── cached_match.py              # 候选向量缓存匹配

@@ -19,7 +19,7 @@ Core idea (zero geocoding API, zero centroid-fallback bias):
 """
 import json
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -250,16 +250,28 @@ class AddressGraph:
         P = sparse.diags(1.0 / s_row) @ S_nodist
         S4 = (P @ P).tocsr()
 
-        # Extract Q x C blocks and blend (85% direct 2-hop IDF anchor overlap + 15% 4-hop neighborhood bridge)
-        s2_qc = S2[: self.n_q, self.n_q :].toarray()
-        s4_qc = S4[: self.n_q, self.n_q :].toarray()
-        self.sim_mat = np.clip(0.85 * s2_qc + 0.15 * np.minimum(1.0, s4_qc * 3.0), 0.0, 1.0)
+        # Extract Q x C sparse CSR blocks (NO dense O(n_q * n_c) materialization!)
+        s2_qc = S2[: self.n_q, self.n_q :].tocsr()
+        s4_qc = S4[: self.n_q, self.n_q :].tocsr()
+        s4_scaled = s4_qc.copy()
+        if s4_scaled.nnz > 0:
+            s4_scaled.data = np.minimum(1.0, s4_scaled.data * 3.0)
+        self.S2_qc = s2_qc
+        self.S4_qc = s4_qc
+        sim_csr = (0.85 * s2_qc + 0.15 * s4_scaled).tocsr()
+        if sim_csr.nnz > 0:
+            sim_csr.data = np.clip(sim_csr.data, 0.0, 1.0)
+        self.sim_csr = sim_csr
+
         self.q_nodes = all_store_nodes[: self.n_q]
         self.c_nodes = all_store_nodes[self.n_q :]
+        self.q_scopes = [(p.get("scope") or "").strip() or "DEFAULT_SCOPE" for p in q_parsed]
+        self.c_scopes = [(p.get("scope") or "").strip() or "DEFAULT_SCOPE" for p in c_parsed]
         self.q_srels = [p.get("spatial_rels", []) for p in q_parsed]
         self.c_srels = [p.get("spatial_rels", []) for p in c_parsed]
         self.df = df
-        self.osm_bridge_mat = np.zeros((self.n_q, self.n_c), dtype=np.float64)
+        self.osm_scores: Dict[Tuple[int, int], float] = {}
+        self.osm_scores_by_q: Dict[int, Dict[int, float]] = defaultdict(dict)
         self.osm_evidence: Dict[Tuple[int, int], str] = {}
 
         if osm_topology_path and Path(osm_topology_path).exists():
@@ -267,9 +279,12 @@ class AddressGraph:
 
     def _inject_osm_topology(self, topo_path: str):
         """
-        Enrich Q x C similarity with degree-damped OSM spatial topology priors:
+        Enrich sparse Q x C similarity with degree-damped OSM spatial topology priors using
+        scoped inverted indices (avoids O(n_q * n_c) all-pairs scan):
           - Road_q intersects Road_c in OSM (bridges dual-frontage streets!)
+          - Road_q and Road_c bound the same urban street block
           - Road_q borders AOI_c (or AOI_q borders Road_c) in OSM
+          - QSR spatial-compatibility evidence via directed OSM AOI edges (v1 & v2 schema)
         Degree damping 1 / sqrt(deg(r1) * deg(r2)) suppresses long arterial hub roads.
         """
         with open(topo_path, "r", encoding="utf-8") as f:
@@ -278,133 +293,190 @@ class AddressGraph:
         road_same_block = {k: set(v) for k, v in topo.get("road_same_block", {}).items()}
         aoi_roads_raw = topo.get("aoi_roads", {})
         aoi_dir_raw = topo.get("aoi_dir_edges", {})
-        # Build canonical ref_stem -> list of (tgt_stem, dir, dist_bin)
+
+        # Build canonical ref_stem -> list of (tgt_stem, dir, dist_bin) supporting both v1 (3-tuple) and v2 (5-tuple)
         aoi_dir: Dict[str, List[Tuple[str, str, str]]] = {}
         for ref_k, nbrs in aoi_dir_raw.items():
             ref_c = _clean_aoi_node(ref_k, self.strip_prefixes)
-            items = [(_clean_aoi_node(t, self.strip_prefixes), d, db) for t, d, db in nbrs]
+            items = [(_clean_aoi_node(item[0], self.strip_prefixes), item[1], item[2]) for item in nbrs if len(item) >= 3]
             aoi_dir.setdefault(ref_k, []).extend(items)
             if ref_c and len(ref_c) >= 2 and ref_c != ref_k:
                 aoi_dir.setdefault(ref_c, []).extend(items)
-        # Build canonical AOI stem -> bordering roads map
+
+        # Build canonical AOI stem -> bordering roads map & reverse road -> AOIs map
         aoi_roads: Dict[str, set] = {}
+        road_to_aois: Dict[str, set] = defaultdict(set)
         for k, v in aoi_roads_raw.items():
             ck = _clean_aoi_node(k, self.strip_prefixes)
             if len(k) >= 2 and not re.search(r"[()（）]", k):
                 aoi_roads.setdefault(k, set()).update(v)
+                for r in v:
+                    road_to_aois[r].add(k)
             if ck and len(ck) >= 2 and not re.search(r"[()（）]", ck) and ck not in ("店", "超市", "广场", "小区"):
                 aoi_roads.setdefault(ck, set()).update(v)
+                for r in v:
+                    road_to_aois[r].add(ck)
+
+        # Build scoped inverted indices over candidates (O(nnz_c))
+        scope_road_to_c: Dict[Tuple[str, str], List[int]] = defaultdict(list)
+        scope_aoi_to_c: Dict[Tuple[str, str], List[int]] = defaultdict(list)
+        scope_to_c_with_srels: Dict[str, List[int]] = defaultdict(list)
+        c_aois_by_idx: List[List[str]] = []
+        for ci in range(self.n_c):
+            c_aois = []
+            c_scopes = set()
+            for t, sc, v in self.c_nodes[ci]:
+                c_scopes.add(sc)
+                if t == "ROAD":
+                    scope_road_to_c[(sc, v)].append(ci)
+                elif t == "AOI":
+                    scope_aoi_to_c[(sc, v)].append(ci)
+                    c_aois.append(v)
+            c_aois_by_idx.append(c_aois)
+            if self.c_srels[ci]:
+                c_scopes.add(self.c_scopes[ci])
+                for sc in c_scopes:
+                    scope_to_c_with_srels[sc].append(ci)
+
+        # Helper to record best OSM score per (qi, ci)
+        def _update_best(best_map: Dict[int, Tuple[float, str]], ci: int, sc_val: float, ev_str: str):
+            prev = best_map.get(ci)
+            if prev is None or sc_val > prev[0]:
+                best_map[ci] = (sc_val, ev_str)
 
         for qi in range(self.n_q):
-            q_roads = [v for t, _, v in self.q_nodes[qi] if t == "ROAD"]
-            q_aois = [v for t, _, v in self.q_nodes[qi] if t == "AOI"]
-            q_scopes = {sc for _, sc, _ in self.q_nodes[qi]}
-            if not q_roads and not q_aois:
+            q_roads = [(sc, v) for t, sc, v in self.q_nodes[qi] if t == "ROAD"]
+            q_aois = [(sc, v) for t, sc, v in self.q_nodes[qi] if t == "AOI"]
+            q_scopes = {sc for _, sc, _ in self.q_nodes[qi]} | {self.q_scopes[qi]}
+            if not q_roads and not q_aois and not self.q_srels[qi]:
                 continue
-            for ci in range(self.n_c):
-                c_scopes = {sc for _, sc, _ in self.c_nodes[ci]}
-                # Never bridge two stores from different geographic scopes via OSM names
-                if q_scopes and c_scopes and not (q_scopes & c_scopes):
-                    continue
-                c_roads = [v for t, _, v in self.c_nodes[ci] if t == "ROAD"]
-                c_aois = [v for t, _, v in self.c_nodes[ci] if t == "AOI"]
-                best_osm = 0.0
-                best_ev = ""
 
-                # 1. Road <-> Road intersection in OSM (different roads that physically cross!)
-                for qr in q_roads:
-                    adj_q = road_adj.get(qr)
-                    if adj_q:
-                        for cr in c_roads:
-                            if cr != qr and cr in adj_q:
-                                deg_q = max(1, len(adj_q))
-                                deg_c = max(1, len(road_adj.get(cr, [1])))
-                                sc = min(0.45, max(0.12, 1.2 / np.sqrt(deg_q * deg_c)))
-                                if sc > best_osm:
-                                    best_osm = sc
-                                    best_ev = f"OSM路口({qr}×{cr})"
-                    # 1b. Same Street-Block Hyperedge (bridges parallel dual-frontage roads!)
-                    blk_q = road_same_block.get(qr)
-                    if blk_q:
-                        for cr in c_roads:
-                            if cr != qr and cr in blk_q:
-                                deg_q = max(1, len(blk_q))
-                                deg_c = max(1, len(road_same_block.get(cr, [1])))
-                                sc = min(0.38, max(0.12, 1.0 / np.sqrt(deg_q * deg_c)))
-                                if sc > best_osm:
-                                    best_osm = sc
-                                    best_ev = f"OSM同街区({qr}∥{cr})"
+            best_for_q: Dict[int, Tuple[float, str]] = {}
 
-                # 2. AOI <-> Road bordering in OSM
-                for qa in q_aois:
-                    rset = aoi_roads.get(qa)
-                    if rset:
-                        for cr in c_roads:
-                            if cr in rset:
-                                sc = 0.40
-                                if sc > best_osm:
-                                    best_osm = sc
-                                    best_ev = f"OSM临街({qa}↔{cr})"
-                for ca in c_aois:
-                    rset = aoi_roads.get(ca)
-                    if rset:
-                        for qr in q_roads:
-                            if qr in rset:
-                                sc = 0.40
-                                if sc > best_osm:
-                                    best_osm = sc
-                                    best_ev = f"OSM临街({ca}↔{qr})"
-
-                # 3. Qualitative Spatial Reasoning (QSR) compatibility via OSM directed edges
-                #    (spatial compatibility evidence — NOT identity equivalence):
-                def _check_qsr_bridge(rels, target_aois):
-                    nonlocal best_osm, best_ev
-                    for sr in rels:
-                        ref_c = _clean_aoi_node(sr.get("ref", ""), self.strip_prefixes)
-                        nbrs = aoi_dir.get(sr.get("ref", "")) or aoi_dir.get(ref_c)
-                        if not nbrs:
+            # 1. Road <-> Road intersection & same-block hyperedge (via inverted index)
+            for sc, qr in q_roads:
+                adj_q = road_adj.get(qr)
+                if adj_q:
+                    deg_q = max(1, len(adj_q))
+                    for cr in adj_q:
+                        if cr == qr:
                             continue
-                        for tgt_stem, d8, dbin in nbrs:
-                            if any(tgt_stem == ta or (len(tgt_stem) >= 2 and tgt_stem in ta) for ta in target_aois):
-                                if sr["rel"] == "CARDINAL" and sr["dir"] == d8:
-                                    # Check distance bucket compatibility too!
-                                    req_dist = sr.get("dist", "unspecified")
-                                    if req_dist in ("unspecified", dbin):
-                                        sc = 0.42
-                                        if sc > best_osm:
-                                            best_osm = sc
-                                            best_ev = f"OSM方位兼容({tgt_stem}在{ref_c}{d8}/{dbin})"
-                                elif sr["rel"] == "OPPOSITE" and dbin == "near":
-                                    sc = 0.36
-                                    if sc > best_osm:
-                                        best_osm = sc
-                                        best_ev = f"OSM对面兼容({tgt_stem}对面{ref_c})"
-                                elif sr["rel"] == "ADJACENT" and dbin == "near":
-                                    sc = 0.34
-                                    if sc > best_osm:
-                                        best_osm = sc
-                                        best_ev = f"OSM相邻兼容({tgt_stem}邻{ref_c})"
+                        c_hits = scope_road_to_c.get((sc, cr))
+                        if c_hits:
+                            deg_c = max(1, len(road_adj.get(cr, [1])))
+                            score = min(0.45, max(0.12, 1.2 / np.sqrt(deg_q * deg_c)))
+                            ev = f"OSM路口({qr}×{cr})"
+                            for ci in c_hits:
+                                _update_best(best_for_q, ci, score, ev)
 
-                if self.q_srels[qi] and c_aois:
-                    _check_qsr_bridge(self.q_srels[qi], c_aois)
-                if self.c_srels[ci] and q_aois:
-                    _check_qsr_bridge(self.c_srels[ci], q_aois)
+                blk_q = road_same_block.get(qr)
+                if blk_q:
+                    deg_q = max(1, len(blk_q))
+                    for cr in blk_q:
+                        if cr == qr:
+                            continue
+                        c_hits = scope_road_to_c.get((sc, cr))
+                        if c_hits:
+                            deg_c = max(1, len(road_same_block.get(cr, [1])))
+                            score = min(0.38, max(0.12, 1.0 / np.sqrt(deg_q * deg_c)))
+                            ev = f"OSM同街区({qr}∥{cr})"
+                            for ci in c_hits:
+                                _update_best(best_for_q, ci, score, ev)
 
-                if best_osm > 0:
-                    self.osm_bridge_mat[qi, ci] = best_osm
-                    self.osm_evidence[(qi, ci)] = best_ev
-                    self.sim_mat[qi, ci] = min(1.0, self.sim_mat[qi, ci] + 0.45 * best_osm)
+                # 2b. Candidate AOI borders Query Road
+                for ca in road_to_aois.get(qr, ()):
+                    c_hits = scope_aoi_to_c.get((sc, ca))
+                    if c_hits:
+                        ev = f"OSM临街({ca}↔{qr})"
+                        for ci in c_hits:
+                            _update_best(best_for_q, ci, 0.40, ev)
+
+            # 2a. Query AOI borders Candidate Road
+            for sc, qa in q_aois:
+                for cr in aoi_roads.get(qa, ()):
+                    c_hits = scope_road_to_c.get((sc, cr))
+                    if c_hits:
+                        ev = f"OSM临街({qa}↔{cr})"
+                        for ci in c_hits:
+                            _update_best(best_for_q, ci, 0.40, ev)
+
+            # 3. Qualitative Spatial Reasoning (QSR) compatibility via OSM directed edges
+            if self.q_srels[qi]:
+                for sr in self.q_srels[qi]:
+                    ref_c = _clean_aoi_node(sr.get("ref", ""), self.strip_prefixes)
+                    nbrs = aoi_dir.get(sr.get("ref", "")) or aoi_dir.get(ref_c)
+                    if not nbrs:
+                        continue
+                    for tgt_stem, d8, dbin in nbrs:
+                        if len(tgt_stem) < 2:
+                            continue
+                        sc_val, ev_str = 0.0, ""
+                        if sr["rel"] == "CARDINAL" and sr["dir"] == d8:
+                            req_dist = sr.get("dist", "unspecified")
+                            if req_dist in ("unspecified", dbin):
+                                sc_val = 0.42
+                                ev_str = f"OSM方位兼容({tgt_stem}在{ref_c}{d8}/{dbin})"
+                        elif sr["rel"] == "OPPOSITE" and dbin == "near":
+                            sc_val = 0.36
+                            ev_str = f"OSM对面兼容({tgt_stem}对面{ref_c})"
+                        elif sr["rel"] == "ADJACENT" and dbin == "near":
+                            sc_val = 0.34
+                            ev_str = f"OSM相邻兼容({tgt_stem}邻{ref_c})"
+                        if sc_val > 0.0:
+                            for sc in q_scopes:
+                                for ci in scope_aoi_to_c.get((sc, tgt_stem), ()):
+                                    _update_best(best_for_q, ci, sc_val, ev_str)
+
+            # 3b. Reverse QSR: Candidate has spatial_rels pointing to Query AOIs
+            if q_aois:
+                q_aoi_vals = [v for _, v in q_aois]
+                for sc in q_scopes:
+                    for ci in scope_to_c_with_srels.get(sc, ()):
+                        for sr in self.c_srels[ci]:
+                            ref_c = _clean_aoi_node(sr.get("ref", ""), self.strip_prefixes)
+                            nbrs = aoi_dir.get(sr.get("ref", "")) or aoi_dir.get(ref_c)
+                            if not nbrs:
+                                continue
+                            for tgt_stem, d8, dbin in nbrs:
+                                if any(tgt_stem == qa or (len(tgt_stem) >= 2 and tgt_stem in qa) for qa in q_aoi_vals):
+                                    if sr["rel"] == "CARDINAL" and sr["dir"] == d8:
+                                        req_dist = sr.get("dist", "unspecified")
+                                        if req_dist in ("unspecified", dbin):
+                                            _update_best(best_for_q, ci, 0.42, f"OSM方位兼容({tgt_stem}在{ref_c}{d8}/{dbin})")
+                                    elif sr["rel"] == "OPPOSITE" and dbin == "near":
+                                        _update_best(best_for_q, ci, 0.36, f"OSM对面兼容({tgt_stem}对面{ref_c})")
+                                    elif sr["rel"] == "ADJACENT" and dbin == "near":
+                                        _update_best(best_for_q, ci, 0.34, f"OSM相邻兼容({tgt_stem}邻{ref_c})")
+
+            for ci, (best_osm, best_ev) in best_for_q.items():
+                self.osm_scores[(qi, ci)] = best_osm
+                self.osm_scores_by_q[qi][ci] = best_osm
+                self.osm_evidence[(qi, ci)] = best_ev
+
+    def pair_score(self, qi: int, ci: int) -> float:
+        """O(log nnz) sparse lookup for a single (qi, ci) pair without dense matrix materialization."""
+        base = float(self.sim_csr[qi, ci])
+        osm = self.osm_scores_by_q.get(qi, {}).get(ci, 0.0)
+        return min(1.0, base + 0.45 * osm)
 
     def get_similarity_matrix(self) -> np.ndarray:
-        return self.sim_mat
+        """Materialize dense Q x C similarity matrix on demand (for small/medium city partitions)."""
+        mat = self.sim_csr.toarray()
+        for (qi, ci), osm in self.osm_scores.items():
+            mat[qi, ci] = min(1.0, mat[qi, ci] + 0.45 * osm)
+        return mat
 
     def topk_candidates(self, qi: int, k: int = 10) -> List[int]:
-        row = self.sim_mat[qi]
-        nz = np.where(row > 0.08)[0]
-        if len(nz) == 0:
+        """Sparse Top-K candidate retrieval directly from CSR row + OSM neighbor dict."""
+        row = self.sim_csr.getrow(qi)
+        scores: Dict[int, float] = {int(c): float(v) for c, v in zip(row.indices, row.data)}
+        for ci, osm in self.osm_scores_by_q.get(qi, {}).items():
+            scores[ci] = min(1.0, scores.get(ci, 0.0) + 0.45 * osm)
+        filtered = [(ci, sc) for ci, sc in scores.items() if sc > 0.08]
+        if not filtered:
             return []
-        order = nz[np.argsort(-row[nz])[:k]]
-        return order.tolist()
+        filtered.sort(key=lambda x: -x[1])
+        return [ci for ci, _ in filtered[:k]]
 
     def shared_anchors(self, qi: int, ci: int, max_items: int = 3) -> str:
         """Return human-readable highest-IDF shared graph anchor nodes."""

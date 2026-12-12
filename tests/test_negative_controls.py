@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
+from scipy import sparse
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -31,6 +32,7 @@ from calibrate_fusion import (  # noqa: E402
     predict_calibrated_prob,
     validate_calibrator,
 )
+from inference_solver import solve_assignment  # noqa: E402
 from parse_entity import (  # noqa: E402
     AddressParser,
     check_spatial_relation_conflict,
@@ -290,3 +292,68 @@ def test_nc10_new_city_graceful_degradation_no_hardcoding():
     c = [dict(parsed, scope="苏州市", dist="工业园区", branch_locs=[], branch_seqs=[])]
     g = AddressGraph(q, c, osm_topology_path=None)
     assert g.get_similarity_matrix()[0, 0] > 0.8
+
+
+def test_wp03_osm_v2_multi_instance_aoi_preservation(tmp_path):
+    """WP03: OSM v2 5-tuple aoi_dir_edges preserves multiple homonymous landmark instances."""
+    topo = {
+        "schema_version": "2.0",
+        "geographic_scope": "烟台市",
+        "road_adj": {},
+        "road_same_block": {},
+        "aoi_roads": {},
+        "aoi_dir_edges": {
+            "实验小学": [
+                ["金桥大厦", "E", "mid", "way:1001", "way:2001"],
+                ["海韵花园", "W", "near", "way:9999", "way:8888"],
+            ]
+        },
+    }
+    topo_file = tmp_path / "osm_v2.json"
+    topo_file.write_text(json.dumps(topo, ensure_ascii=False), encoding="utf-8")
+
+    q = [
+        _make_entity(scope="烟台市", spatial_rels=[{"rel": "CARDINAL", "dir": "E", "dist": "mid", "ref": "实验小学"}]),
+        _make_entity(scope="烟台市", spatial_rels=[{"rel": "CARDINAL", "dir": "W", "dist": "near", "ref": "实验小学"}]),
+    ]
+    c = [
+        _make_entity(scope="烟台市", aois=["金桥大厦"]),
+        _make_entity(scope="烟台市", aois=["海韵花园"]),
+    ]
+    g = AddressGraph(q, c, osm_topology_path=str(topo_file))
+    assert g.pair_score(0, 0) > 0.0 and g.pair_score(0, 1) == 0.0
+    assert g.pair_score(1, 1) > 0.0 and g.pair_score(1, 0) == 0.0
+
+
+def test_wp04_sparse_address_graph_no_dense_init():
+    """WP04: AddressGraph keeps S2_qc, S4_qc, and sim_csr strictly sparse CSR."""
+    q = [_make_entity(scope="烟台市", roads=["迎春大街"], aois=["万达广场"])]
+    c = [
+        _make_entity(scope="烟台市", roads=["迎春大街"], aois=["万达广场"]),
+        _make_entity(scope="烟台市", roads=["观海路"], aois=["银座商城"]),
+    ]
+    g = AddressGraph(q, c)
+    assert sparse.isspmatrix_csr(g.S2_qc)
+    assert sparse.isspmatrix_csr(g.S4_qc)
+    assert sparse.isspmatrix_csr(g.sim_csr)
+    dense = g.get_similarity_matrix()
+    for ci in range(len(c)):
+        assert abs(g.pair_score(0, ci) - float(dense[0, ci])) < 1e-12
+
+
+def test_wp04_decoupled_inference_solvers():
+    """WP04: solve_assignment supports one_to_one (1:1), many_to_one (N:1), and threshold."""
+    fused = np.array([
+        [0.95, 0.40],
+        [0.88, 0.80],
+        [0.30, 0.25],
+    ], dtype=np.float64)
+    u_idx = [0, 1, 2]
+    a_1to1 = solve_assignment(fused, u_idx, unmatch_th=0.62, mode="one_to_one")
+    assert a_1to1 == {0: 0, 1: 1, 2: None}
+
+    a_nto1 = solve_assignment(fused, u_idx, unmatch_th=0.62, mode="many_to_one")
+    assert a_nto1 == {0: 0, 1: 0, 2: None}
+
+    a_th = solve_assignment(fused, u_idx, unmatch_th=0.62, mode="threshold")
+    assert a_th == {0: 0, 1: 0, 2: None}

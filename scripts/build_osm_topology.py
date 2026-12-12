@@ -29,7 +29,7 @@ from typing import Dict, List, Set, Tuple
 
 import numpy as np
 import osmium
-from shapely.geometry import LineString, Point
+from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import polygonize, unary_union
 from shapely.strtree import STRtree
 
@@ -57,12 +57,12 @@ class OSMTopologyExtractor(osmium.SimpleHandler):
         self.min_lon, self.min_lat, self.max_lon, self.max_lat = bbox
         # node_id -> set of road names touching this node (exact intersections!)
         self.node_roads: Dict[int, Set[str]] = defaultdict(set)
-        # List of (road_name, LineString) for spatial indexing
-        self.road_geoms: List[Tuple[str, LineString]] = []
+        # List of (way_id, road_name, LineString) for spatial indexing
+        self.road_geoms: List[Tuple[str, str, LineString]] = []
         # All highway lines (including unnamed connectors) for closed Street Block polygonization
         self.all_highway_lines: List[LineString] = []
-        # List of (aoi_name, Point) for AOI-to-road proximity
-        self.aoi_points: List[Tuple[str, Point]] = []
+        # List of (osm_entity_id, aoi_name, geometry_for_road_border, centroid_point)
+        self.aoi_objs: List[Tuple[str, str, object, Point]] = []
         self.road_names: Set[str] = set()
         self.aoi_names: Set[str] = set()
 
@@ -82,7 +82,8 @@ class OSMTopologyExtractor(osmium.SimpleHandler):
         if any(k in tags for k in ("shop", "amenity", "landuse", "building", "place", "leisure", "tourism")):
             cname = clean_osm_aoi(name)
             if len(cname) >= 2:
-                self.aoi_points.append((cname, Point(lon, lat)))
+                pt = Point(lon, lat)
+                self.aoi_objs.append((f"node:{n.id}", cname, pt, pt))
                 self.aoi_names.add(cname)
 
     def way(self, w):
@@ -115,14 +116,24 @@ class OSMTopologyExtractor(osmium.SimpleHandler):
                     self.road_names.add(rname)
                     for nid in node_ids:
                         self.node_roads[nid].add(rname)
-                    self.road_geoms.append((rname, LineString(coords)))
+                    self.road_geoms.append((f"way:{w.id}", rname, LineString(coords)))
         elif name and any(k in tags for k in ("landuse", "building", "shop", "amenity", "leisure", "place", "tourism")):
             cname = clean_osm_aoi(name)
             if len(cname) >= 2:
-                # Centroid of polygon/way in WGS-84
                 xs = [c[0] for c in coords]
                 ys = [c[1] for c in coords]
-                self.aoi_points.append((cname, Point(sum(xs) / len(xs), sum(ys) / len(ys))))
+                centroid = Point(sum(xs) / len(xs), sum(ys) / len(ys))
+                # Preserve actual polygon footprint for closed AOI ways (better frontage detection than centroid!)
+                if len(coords) >= 4 and coords[0] == coords[-1]:
+                    try:
+                        geom = Polygon(coords)
+                        if not geom.is_valid:
+                            geom = centroid
+                    except Exception:
+                        geom = centroid
+                else:
+                    geom = LineString(coords)
+                self.aoi_objs.append((f"way:{w.id}", cname, geom, centroid))
                 self.aoi_names.add(cname)
 
 
@@ -134,14 +145,19 @@ def _bearing_to_8dir(dx_m: float, dy_m: float) -> str:
     return dirs[idx]
 
 
-def build_topology(pbf_path: str, bbox: Tuple[float, float, float, float], radius_m: float = 150.0) -> dict:
+def build_topology(
+    pbf_path: str,
+    bbox: Tuple[float, float, float, float],
+    radius_m: float = 150.0,
+    scope: str = "DEFAULT_SCOPE",
+) -> dict:
     t0 = time.time()
     handler = OSMTopologyExtractor(bbox)
     handler.apply_file(pbf_path, locations=True, idx="flex_mem")
     print(
         f"[OSM] Parsed {pbf_path} in {time.time() - t0:.1f}s | "
         f"unique roads={len(handler.road_names)}, road_ways={len(handler.road_geoms)}, "
-        f"unique AOIs={len(handler.aoi_names)}, aoi_objs={len(handler.aoi_points)}"
+        f"unique AOIs={len(handler.aoi_names)}, aoi_objs={len(handler.aoi_objs)}"
     )
 
     # 1. Exact Road <-> Road intersections via shared OSM junction nodes
@@ -154,29 +170,50 @@ def build_topology(pbf_path: str, bbox: Tuple[float, float, float, float], radiu
                     road_adj[rlist[i]].add(rlist[j])
                     road_adj[rlist[j]].add(rlist[i])
 
-    # 2. AOI -> bordering roads via Shapely STRtree (approximate degree radius at mid-lat)
+    # 2. AOI -> bordering roads via Shapely STRtree
+    #    Use tighter 45m buffer around real polygon footprints vs radius_m around point POIs.
     mid_lat = 0.5 * (bbox[1] + bbox[3])
-    deg_lat = radius_m / 111320.0
-    deg_lon = radius_m / (111320.0 * math.cos(math.radians(mid_lat)))
-    deg_buf = max(deg_lat, deg_lon)
+    km_per_deg_lat = 111.32
+    km_per_deg_lon = 111.32 * math.cos(math.radians(mid_lat))
+    deg_pt_buf = max(radius_m / 111320.0, radius_m / (km_per_deg_lon * 1000.0))
+    deg_poly_buf = max(45.0 / 111320.0, 45.0 / (km_per_deg_lon * 1000.0))
 
-    road_lines = [g for _, g in handler.road_geoms]
-    road_line_names = [rn for rn, _ in handler.road_geoms]
+    road_lines = [g for _, _, g in handler.road_geoms]
+    road_line_names = [rn for _, rn, _ in handler.road_geoms]
     tree = STRtree(road_lines)
 
+    # Deduplicate same-name AOI objects ONLY if within 150m of an already-kept instance
+    # (prevents collapsing distinct homonymous schools/hotels/malls in different parts of the city!)
+    distinct_aois: List[Tuple[str, str, object, Point]] = []
+    kept_by_name: Dict[str, List[Point]] = defaultdict(list)
+    for eid, aname, geom, pt in handler.aoi_objs:
+        if len(aname) < 2 or re.search(r"[()（）]", aname):
+            continue
+        is_near_dup = False
+        for prev_pt in kept_by_name[aname]:
+            dx = (pt.x - prev_pt.x) * km_per_deg_lon * 1000.0
+            dy = (pt.y - prev_pt.y) * km_per_deg_lat * 1000.0
+            if math.hypot(dx, dy) < 150.0:
+                is_near_dup = True
+                break
+        if not is_near_dup:
+            kept_by_name[aname].append(pt)
+            distinct_aois.append((eid, aname, geom, pt))
+
     aoi_roads: Dict[str, Set[str]] = defaultdict(set)
-    for aoi_name, pt in handler.aoi_points:
-        buf = pt.buffer(deg_buf)
+    entity_roads: Dict[str, List[str]] = {}
+    for eid, aoi_name, geom, _ in distinct_aois:
+        buf = geom.buffer(deg_poly_buf if isinstance(geom, Polygon) else deg_pt_buf)
         hit_idxs = tree.query(buf, predicate="intersects")
-        for idx in hit_idxs:
-            aoi_roads[aoi_name].add(road_line_names[int(idx)])
+        r_hits = sorted({road_line_names[int(idx)] for idx in hit_idxs})
+        if r_hits:
+            entity_roads[eid] = r_hits
+            aoi_roads[aoi_name].update(r_hits)
 
     # 3. Street Block Hyperedges (HGI KDD 2023 / HygMap IJCAI):
     #    Polygonize OSM road network into closed urban blocks (0.005 km^2 ~ 1.0 km^2).
     #    Two parallel roads bounding the same commercial/residential block share a hyperedge!
     t_blk = time.time()
-    km_per_deg_lat = 111.32
-    km_per_deg_lon = 111.32 * math.cos(math.radians(mid_lat))
     deg2_to_km2 = km_per_deg_lat * km_per_deg_lon
     block_buf_deg = 25.0 / 111320.0
 
@@ -201,29 +238,22 @@ def build_topology(pbf_path: str, bbox: Tuple[float, float, float, float], radiu
                         road_same_block[blist[i]].add(blist[j])
                         road_same_block[blist[j]].add(blist[i])
 
-    # 4. Directed Relative-Direction Edges between nearby OSM AOIs (< 300m):
+    # 4. Directed Relative-Direction Edges between nearby distinct OSM AOI instances (< 300m):
     #    Provides Qualitative Spatial Reasoning (QSR) spatial-compatibility evidence
     #    (NOT identity equivalence): narrows candidates when (Store_A, DIR, Ref) is
     #    spatially compatible with OSM(AOI_B, DIR, Ref).
-    #    Uses only relative (dx, dy) inside OSM -> 100% immune to GCJ-02 offset!
+    #    Preserves distinct OSM entity IDs for homonymous landmarks across the city!
     t_dir = time.time()
-    # Deduplicate AOIs by name (keep first representative point)
-    unique_aoi_pts: List[Tuple[str, Point]] = []
-    seen_aoi = set()
-    for aname, pt in handler.aoi_points:
-        if aname not in seen_aoi and len(aname) >= 2 and not re.search(r"[()（）]", aname):
-            seen_aoi.add(aname)
-            unique_aoi_pts.append((aname, pt))
-
-    aoi_pt_geoms = [pt for _, pt in unique_aoi_pts]
-    aoi_pt_names = [nm for nm, _ in unique_aoi_pts]
+    aoi_pt_geoms = [pt for _, _, _, pt in distinct_aois]
+    aoi_pt_names = [nm for _, nm, _, _ in distinct_aois]
+    aoi_pt_ids = [eid for eid, _, _, _ in distinct_aois]
     aoi_tree = STRtree(aoi_pt_geoms)
     dir_buf_deg = 300.0 / 111320.0
-    aoi_dir_edges: Dict[str, List[List[str]]] = defaultdict(list)  # ref -> [[target_aoi, dir, dist_bin], ...]
+    # ref_name -> [[target_aoi, dir, dist_bin, ref_osm_id, tgt_osm_id], ...]
+    aoi_dir_edges: Dict[str, List[List[str]]] = defaultdict(list)
     n_dir_edges = 0
-    for i, (ref_name, ref_pt) in enumerate(unique_aoi_pts):
+    for i, (ref_id, ref_name, _, ref_pt) in enumerate(distinct_aois):
         hits = aoi_tree.query(ref_pt.buffer(dir_buf_deg), predicate="intersects")
-        # Limit fan-out per landmark to top-15 nearest neighbors to keep JSON compact
         cand_list = []
         for j in hits:
             j = int(j)
@@ -234,12 +264,23 @@ def build_topology(pbf_path: str, bbox: Tuple[float, float, float, float], radiu
             dy_m = (tgt_pt.y - ref_pt.y) * km_per_deg_lat * 1000.0
             dist_m = math.hypot(dx_m, dy_m)
             if 5.0 <= dist_m <= 300.0:
-                cand_list.append((dist_m, aoi_pt_names[j], _bearing_to_8dir(dx_m, dy_m)))
+                cand_list.append((dist_m, aoi_pt_names[j], aoi_pt_ids[j], _bearing_to_8dir(dx_m, dy_m)))
         cand_list.sort(key=lambda x: x[0])
-        for dist_m, tgt_name, d8 in cand_list[:12]:
+        for dist_m, tgt_name, tgt_id, d8 in cand_list[:12]:
             dbin = "near" if dist_m <= 100.0 else "mid"
-            aoi_dir_edges[ref_name].append([tgt_name, d8, dbin])
+            aoi_dir_edges[ref_name].append([tgt_name, d8, dbin, ref_id, tgt_id])
             n_dir_edges += 1
+
+    # Record multi-instance homonymous AOI registry for explicit spatial disambiguation
+    multi_instance_aois = {
+        nm: [
+            {"entity_id": eid, "roads": entity_roads.get(eid, [])}
+            for eid, aname, _, _ in distinct_aois
+            if aname == nm
+        ]
+        for nm, pts in kept_by_name.items()
+        if len(pts) > 1
+    }
 
     road_adj_out = {k: sorted(v) for k, v in sorted(road_adj.items())}
     road_block_out = {k: sorted(v) for k, v in sorted(road_same_block.items()) if v}
@@ -249,18 +290,25 @@ def build_topology(pbf_path: str, bbox: Tuple[float, float, float, float], radiu
     n_block_edges = sum(len(v) for v in road_block_out.values()) // 2
     n_aoi_edges = sum(len(v) for v in aoi_roads_out.values())
     print(
-        f"[OSM] Topology built in {time.time() - t0:.1f}s (blocks {time.time() - t_blk:.1f}s, "
-        f"dir {time.time() - t_dir:.1f}s) | valid_blocks={n_valid_blocks}, road-road={n_road_edges}, "
-        f"same-block={n_block_edges}, aoi-road={n_aoi_edges}, aoi-dir={n_dir_edges}"
+        f"[OSM] Topology v2 built in {time.time() - t0:.1f}s (blocks {time.time() - t_blk:.1f}s, "
+        f"dir {time.time() - t_dir:.1f}s) | scope={scope}, distinct_aois={len(distinct_aois)} "
+        f"(homonymous_groups={len(multi_instance_aois)}), valid_blocks={n_valid_blocks}, "
+        f"road-road={n_road_edges}, same-block={n_block_edges}, aoi-road={n_aoi_edges}, aoi-dir={n_dir_edges}"
     )
 
     return {
+        "schema_version": "2.0",
+        "geographic_scope": scope,
+        "license": "ODbL-1.0 (Map data © OpenStreetMap contributors)",
+        "source_pbf": Path(pbf_path).name,
         "bbox": list(bbox),
         "radius_m": radius_m,
         "stats": {
             "unique_roads": len(handler.road_names),
             "unique_aois": len(handler.aoi_names),
-            "valid_street_blocks": n_valid_blocks,
+            "distinct_aoi_entities": len(distinct_aois),
+            "homonymous_aoi_groups": len(multi_instance_aois),
+            "valid_blocks": n_valid_blocks,
             "road_road_edges": n_road_edges,
             "road_same_block_edges": n_block_edges,
             "aoi_road_edges": n_aoi_edges,
@@ -270,20 +318,22 @@ def build_topology(pbf_path: str, bbox: Tuple[float, float, float, float], radiu
         "road_same_block": road_block_out,
         "aoi_roads": aoi_roads_out,
         "aoi_dir_edges": dict(aoi_dir_edges),
+        "multi_instance_aois": multi_instance_aois,
     }
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Extract OSM Road & AOI Spatial Topology Prior Graph")
+    ap = argparse.ArgumentParser(description="Extract OSM Road & AOI Spatial Topology Prior Graph (v2.0)")
     ap.add_argument("--pbf", required=True, help="Path to local .osm.pbf file")
     ap.add_argument("--bbox", required=True, help="min_lon,min_lat,max_lon,max_lat (e.g. 119.55,36.25,121.95,38.40)")
-    ap.add_argument("--radius-m", type=float, default=150.0, help="AOI-to-road proximity buffer in meters")
+    ap.add_argument("--radius-m", type=float, default=150.0, help="Point AOI-to-road proximity buffer in meters")
+    ap.add_argument("--scope", default="DEFAULT_SCOPE", help="Geographic scope label (e.g., 烟台市)")
     ap.add_argument("--output", required=True, help="Output topology JSON path")
     args = ap.parse_args()
 
     bbox = tuple(float(x) for x in args.bbox.split(","))
     assert len(bbox) == 4, "bbox must be min_lon,min_lat,max_lon,max_lat"
-    topo = build_topology(args.pbf, bbox, radius_m=args.radius_m)
+    topo = build_topology(args.pbf, bbox, radius_m=args.radius_m, scope=args.scope)
 
     out_p = Path(args.output)
     out_p.parent.mkdir(parents=True, exist_ok=True)

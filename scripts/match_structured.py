@@ -44,6 +44,7 @@ from transformers import AutoModel, AutoTokenizer
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from address_graph import AddressGraph
 from calibrate_fusion import export_al_queue, predict_calibrated_prob, validate_calibrator
+from inference_solver import solve_assignment
 from parse_entity import (
     AddressParser,
     compute_slot_alignment,
@@ -436,21 +437,7 @@ def run_pipeline(args):
     unmatch_th = float(args.unmatch_th if args.unmatch_th is not None else thresholds.get("unmatched", 0.56))
     high_th = float(thresholds.get("high_confidence", 0.78))
 
-    n_uq = len(unique_q_idx)
-    # Positive unmatch_th in dummy columns so linear_sum_assignment(-cost_mat)
-    # prefers any candidate with fused_score > unmatch_th, and prefers dummy over < unmatch_th
-    cost_mat = np.full((n_uq, n_c + n_uq), unmatch_th, dtype=np.float64)
-    for r_i, qi in enumerate(unique_q_idx):
-        cost_mat[r_i, :n_c] = fused_mat[qi]
-    row_ind, col_ind = linear_sum_assignment(-cost_mat)
-
-    assigned: Dict[int, Optional[int]] = {}
-    for r_i, c_i in zip(row_ind, col_ind):
-        qi = unique_q_idx[r_i]
-        if c_i < n_c and fused_mat[qi, c_i] >= unmatch_th:
-            assigned[qi] = int(c_i)
-        else:
-            assigned[qi] = None
+    assigned = solve_assignment(fused_mat, unique_q_idx, unmatch_th, mode=args.solver)
     for qi in range(n_q):
         if is_q_dup[qi]:
             assigned[qi] = assigned[seen_q[q_ids[qi]]]
@@ -751,6 +738,8 @@ def main():
     ap.add_argument("--topk-district", type=int, default=10)
     ap.add_argument("--topk-global", type=int, default=10)
     ap.add_argument("--unmatch-th", type=float, default=None)
+    ap.add_argument("--solver", choices=["one_to_one", "many_to_one", "threshold"], default="one_to_one",
+                    help="Constrained inference backend: one_to_one (Hungarian), many_to_one (N:1), or threshold")
     ap.add_argument("--calibrator", default=None, help="Path to Conformal calibrator JSON (from calibrate_fusion.py)")
     ap.add_argument("--export-al-queue", default=None, help="Optional path to export top-N Active Learning queue .xlsx")
     ap.add_argument("--al-n", type=int, default=20, help="Number of pairs in Active Learning queue")

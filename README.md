@@ -228,10 +228,12 @@ topo-er/
 │   ├── paper_draft_pathA.md         # Industrial research paper blueprint & evaluation protocol
 │   └── paper_v1_draft.md            # Full v2.1 research paper draft (technical-review aligned)
 └── scripts/
-    ├── build_osm_topology.py        # Offline OSM (.osm.pbf) road & AOI spatial topology extractor
+    ├── build_osm_topology.py        # Offline OSM (.osm.pbf) v2.0 spatial topology extractor (real OSM IDs + polygons)
     ├── parse_entity.py              # 3-part store name & hierarchical Chinese address parser (+ optional MGeo)
-    ├── address_graph.py             # Training-free canonical address graph (IDF 2-hop / 4-hop)
+    ├── address_graph.py             # Sparse CSR geographically scoped Canonical Address Graph (IDF 2-hop / 4-hop)
+    ├── inference_solver.py          # Decoupled constrained inference backends (one_to_one / many_to_one / threshold)
     ├── match_structured.py          # v2.5 end-to-end structured matching & side-by-side Excel exporter
+    ├── run_ablation.py              # Controlled single-module ablation harness (E0–E5 & leave-one-out)
     ├── calibrate_fusion.py          # Active learning sampler & Split Conformal Prediction calibrator
     ├── match.py                     # Classic one-shot BGE matcher
     ├── cached_match.py              # Cached-embedding BGE + CrossEncoder matcher
