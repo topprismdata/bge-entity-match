@@ -247,6 +247,8 @@ class AddressGraph:
         self.sim_mat = np.clip(0.85 * s2_qc + 0.15 * np.minimum(1.0, s4_qc * 3.0), 0.0, 1.0)
         self.q_nodes = all_store_nodes[: self.n_q]
         self.c_nodes = all_store_nodes[self.n_q :]
+        self.q_srels = [p.get("spatial_rels", []) for p in q_parsed]
+        self.c_srels = [p.get("spatial_rels", []) for p in c_parsed]
         self.df = df
         self.osm_bridge_mat = np.zeros((self.n_q, self.n_c), dtype=np.float64)
         self.osm_evidence: Dict[Tuple[int, int], str] = {}
@@ -266,6 +268,15 @@ class AddressGraph:
         road_adj = {k: set(v) for k, v in topo.get("road_adj", {}).items()}
         road_same_block = {k: set(v) for k, v in topo.get("road_same_block", {}).items()}
         aoi_roads_raw = topo.get("aoi_roads", {})
+        aoi_dir_raw = topo.get("aoi_dir_edges", {})
+        # Build canonical ref_stem -> list of (tgt_stem, dir, dist_bin)
+        aoi_dir: Dict[str, List[Tuple[str, str, str]]] = {}
+        for ref_k, nbrs in aoi_dir_raw.items():
+            ref_c = _clean_aoi_node(ref_k)
+            items = [(_clean_aoi_node(t), d, db) for t, d, db in nbrs]
+            aoi_dir.setdefault(ref_k, []).extend(items)
+            if ref_c and len(ref_c) >= 2 and ref_c != ref_k:
+                aoi_dir.setdefault(ref_c, []).extend(items)
         # Build canonical AOI stem -> bordering roads map
         aoi_roads: Dict[str, set] = {}
         for k, v in aoi_roads_raw.items():
@@ -329,6 +340,33 @@ class AddressGraph:
                                 if sc > best_osm:
                                     best_osm = sc
                                     best_ev = f"OSM临街({ca}↔{qr})"
+
+                # 3. Qualitative Spatial Reasoning (QSR) composition via OSM directed edges:
+                #    e.g., (q, EAST/OPPOSITE, Ref) + OSM(TargetAOI, EAST/near, Ref) & TargetAOI in c_aois
+                def _check_qsr_bridge(rels, target_aois):
+                    nonlocal best_osm, best_ev
+                    for sr in rels:
+                        ref_c = _clean_aoi_node(sr.get("ref", ""))
+                        nbrs = aoi_dir.get(sr.get("ref", "")) or aoi_dir.get(ref_c)
+                        if not nbrs:
+                            continue
+                        for tgt_stem, d8, dbin in nbrs:
+                            if any(tgt_stem == ta or (len(tgt_stem) >= 2 and tgt_stem in ta) for ta in target_aois):
+                                if sr["rel"] == "CARDINAL" and sr["dir"] == d8:
+                                    sc = 0.44
+                                    if sc > best_osm:
+                                        best_osm = sc
+                                        best_ev = f"OSM方位推理({tgt_stem}在{ref_c}{d8})"
+                                elif sr["rel"] in ("OPPOSITE", "ADJACENT") and dbin == "near":
+                                    sc = 0.40
+                                    if sc > best_osm:
+                                        best_osm = sc
+                                        best_ev = f"OSM近邻推理({tgt_stem}近{ref_c})"
+
+                if self.q_srels[qi] and c_aois:
+                    _check_qsr_bridge(self.q_srels[qi], c_aois)
+                if self.c_srels[ci] and q_aois:
+                    _check_qsr_bridge(self.c_srels[ci], q_aois)
 
                 if best_osm > 0:
                     self.osm_bridge_mat[qi, ci] = best_osm

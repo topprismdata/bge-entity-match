@@ -47,6 +47,110 @@ AOI_SUFFIX_PATTERN = (
     r"会所|百货大楼|驻地|村))"
 )
 
+# ── Qualitative Spatial Relation Ontology (QSR) ──────────────────
+# Axioms: cardinal inverses for directional conflict detection (EAST ⊥ WEST, NORTH ⊥ SOUTH)
+CARDINAL_CANON = {
+    "正东": "E", "东侧": "E", "以东": "E", "往东": "E", "向东": "E", "东": "E",
+    "正西": "W", "西侧": "W", "以西": "W", "往西": "W", "向西": "W", "西": "W",
+    "正南": "S", "南侧": "S", "以南": "S", "往南": "S", "向南": "S", "南": "S",
+    "正北": "N", "北侧": "N", "以北": "N", "往北": "N", "向北": "N", "北": "N",
+    "东北侧": "NE", "东北": "NE", "西北侧": "NW", "西北": "NW",
+    "东南侧": "SE", "东南": "SE", "西南侧": "SW", "西南": "SW",
+}
+OPPOSITE_DIR = {"E": "W", "W": "E", "N": "S", "S": "N", "NE": "SW", "SW": "NE", "NW": "SE", "SE": "NW"}
+
+
+def _dist_bucket(meters: Optional[int]) -> str:
+    if meters is None:
+        return "near"
+    if meters <= 100:
+        return "near"
+    if meters <= 350:
+        return "mid"
+    return "far"
+
+
+def extract_spatial_relations(raw_addr: Any, ontology: Dict[str, Any]) -> List[Dict[str, str]]:
+    """
+    Qualitative Spatial Ontology Extractor:
+    Turns relative Chinese address clauses into typed spatial triples:
+      (rel_type, direction, dist_bin, ref_landmark)
+    Examples:
+      '西关海德大酒店对面'       -> {rel: 'OPPOSITE', dir: '',   dist: 'near', ref: '西关海德大酒店'}
+      '莱山镇政府驻地向东约200米' -> {rel: 'CARDINAL', dir: 'E',  dist: 'mid',  ref: '莱山镇政府驻地'}
+      '国苑小区南门西60米'       -> {rel: 'CARDINAL', dir: 'W',  dist: 'near', ref: '国苑小区南门'}
+      '幸福五村幸芝里(海港医院西南)' -> {rel: 'CARDINAL', dir: 'SW', dist: 'near', ref: '海港医院'}
+    """
+    t = normalize_common(raw_addr, ontology)
+    if not t:
+        return []
+    triples: List[Dict[str, str]] = []
+    seen = set()
+
+    # 1. OPPOSITE (对面 / 正对面 / 斜对面)
+    for m in re.finditer(r"([\u4e00-\u9fffA-Za-z0-9]{2,14}?)(?:正对面|斜对面|对面)", t):
+        ref = re.sub(r"^(?:山东省|烟台市|[\u4e00-\u9fff]{2,3}[区市县])+", "", m.group(1)).strip()
+        if len(ref) >= 2 and ("OPPOSITE", ref) not in seen:
+            seen.add(("OPPOSITE", ref))
+            triples.append({"rel": "OPPOSITE", "dir": "", "dist": "near", "ref": ref})
+
+    # 2. CARDINAL_OFFSET (e.g., 向东约200米, 西北侧140米, 往南100米, 西南)
+    dir_pat = r"(东北侧|西北侧|东南侧|西南侧|正东|正西|正南|正北|东侧|西侧|南侧|北侧|以东|以西|以南|以北|往东|往西|往南|往北|向东|向西|向南|向北|东北|西北|东南|西南|东|西|南|北)"
+    for m in re.finditer(
+        r"([\u4e00-\u9fffA-Za-z0-9]{2,14}?)" + dir_pat + r"(?:方向)?(?:约)?(\d{1,4})?米?",
+        t,
+    ):
+        ref_raw, dir_kw, dist_str = m.group(1), m.group(2), m.group(3)
+        # Skip if dir_kw is part of a road/district name like 东路/南街/北关/东关 without distance
+        if dist_str is None and len(dir_kw) == 1:
+            continue
+        ref = re.sub(r"^(?:山东省|烟台市|[\u4e00-\u9fff]{2,3}[区市县])+", "", ref_raw).strip()
+        ref = re.sub(r"[()（）,，\s]+", "", ref)
+        if len(ref) < 2:
+            continue
+        cdir = CARDINAL_CANON.get(dir_kw, "")
+        dbin = _dist_bucket(int(dist_str)) if dist_str else "near"
+        key = ("CARDINAL", cdir, ref)
+        if cdir and key not in seen:
+            seen.add(key)
+            triples.append({"rel": "CARDINAL", "dir": cdir, "dist": dbin, "ref": ref})
+
+    # 3. ADJACENT (旁 / 旁边 / 紧邻 / 靠近)
+    for m in re.finditer(r"([\u4e00-\u9fffA-Za-z0-9]{2,12}?)(?:旁边|旁|紧邻|附近)", t):
+        ref = re.sub(r"^(?:山东省|烟台市|[\u4e00-\u9fff]{2,3}[区市县])+", "", m.group(1)).strip()
+        if len(ref) >= 2 and ("ADJACENT", ref) not in seen:
+            seen.add(("ADJACENT", ref))
+            triples.append({"rel": "ADJACENT", "dir": "", "dist": "near", "ref": ref})
+
+    return triples
+
+
+def check_spatial_relation_conflict(q_rels: List[Dict[str, str]], c_rels: List[Dict[str, str]]) -> Tuple[float, str]:
+    """
+    Qualitative Spatial Reasoning (QSR) compatibility check:
+      - Same reference landmark & identical cardinal direction -> positive reinforcement (+0.08)
+      - Same reference landmark & opposite cardinal direction (e.g., EAST vs WEST >=100m) -> conflict penalty (-0.12)
+    """
+    if not q_rels or not c_rels:
+        return 0.0, ""
+    for qr in q_rels:
+        for cr in c_rels:
+            r1, r2 = qr.get("ref", ""), cr.get("ref", "")
+            if not r1 or not r2:
+                continue
+            same_ref = (r1 == r2) or (len(r1) >= 3 and r1 in r2) or (len(r2) >= 3 and r2 in r1)
+            if not same_ref:
+                continue
+            if qr["rel"] == "CARDINAL" and cr["rel"] == "CARDINAL":
+                d1, d2 = qr["dir"], cr["dir"]
+                if d1 == d2:
+                    return 0.08, f"✓同向方位({r1}:{d1})"
+                if OPPOSITE_DIR.get(d1) == d2:
+                    return -0.12, f"✗互斥方位({r1}:{d1} vs {d2})"
+            elif qr["rel"] == cr["rel"] and qr["rel"] in ("OPPOSITE", "ADJACENT"):
+                return 0.06, f"✓同参照物({r1})"
+    return 0.0, ""
+
 
 def load_ontology(path: Optional[str] = None) -> Dict[str, Any]:
     """Load ontology YAML config with safe defaults."""
@@ -188,9 +292,12 @@ class AddressParser:
     def parse(self, raw_addr: Any) -> Dict[str, Any]:
         t = normalize_common(raw_addr, self.ontology)
         if not t:
-            return {"town": "", "roads": [], "house_nums": [], "aois": [], "clean_addr": ""}
+            return {"town": "", "roads": [], "house_nums": [], "aois": [], "spatial_rels": [], "clean_addr": ""}
 
-        # Strip relative directional noise (e.g., 西北侧140米, 对面, 附近)
+        # Extract Qualitative Spatial Relations BEFORE stripping directional clauses!
+        spatial_rels = extract_spatial_relations(raw_addr, self.ontology)
+
+        # Strip relative directional noise (e.g., 西北侧140米, 对面, 附近) for clean slot parsing
         t_clean = re.sub(
             r"(东|南|西|北|东北|西北|东南|西南|东侧|西侧|南侧|北侧|内|旁|旁边|对面|附近|以东|以西|以南|以北)\s*\d*米?",
             " ",
@@ -271,6 +378,7 @@ class AddressParser:
             "roads": list(dict.fromkeys(roads)),
             "house_nums": list(dict.fromkeys(hnums)),
             "aois": list(dict.fromkeys(aois)),
+            "spatial_rels": spatial_rels,
             "clean_addr": re.sub(r"\s+", " ", t_clean).strip(),
         }
 
@@ -353,6 +461,14 @@ def compute_slot_alignment(q_parsed: Dict[str, Any], c_parsed: Dict[str, Any]) -
         score = min(1.0, max(base, 0.78 + 0.15 * aoi_s))
     else:
         score = base
+    # Qualitative Spatial Relation consistency / conflict check (e.g. EAST vs WEST penalty)
+    qsr_delta, qsr_ev = check_spatial_relation_conflict(
+        q_parsed.get("spatial_rels", []), c_parsed.get("spatial_rels", [])
+    )
+    if qsr_ev:
+        evidences.append(qsr_ev)
+    score = max(0.0, min(1.0, score + qsr_delta))
+
     ev_str = " | ".join(evidences) if evidences else "无显式槽位命中"
     return round(score, 4), ev_str
 

@@ -182,6 +182,7 @@ def parse_dataframe(
         roads = list(dict.fromkeys(a1["roads"] + a2["roads"]))
         house_nums = list(dict.fromkeys(a1["house_nums"] + a2["house_nums"]))
         aois = list(dict.fromkeys(a1["aois"] + a2["aois"]))
+        spatial_rels = a1.get("spatial_rels", []) + a2.get("spatial_rels", [])
 
         # Pure address text & address-first full text for BGE / CrossEncoder
         addr_parts = [p for p in [dist, town, a1["clean_addr"], a2["clean_addr"]] if p]
@@ -206,6 +207,7 @@ def parse_dataframe(
             "roads": roads,
             "house_nums": house_nums,
             "aois": aois,
+            "spatial_rels": spatial_rels,
             "pure_addr_txt": pure_addr_txt,
             "full_txt": full_txt,
         })

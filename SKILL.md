@@ -363,6 +363,7 @@ Do not write new Python code unless the data format is genuinely unsupported.
 
 ## Changelog
 
+- **2026-12-12 (Phase 4 - Offline OSM 3-Layer Topology + QSR Spatial Ontology)**: Added `scripts/build_osm_topology.py` (exact road junctions + `polygonize` street-block hyperedges for parallel dual-frontage roads + 8-wind directed relative-direction edges, 100% GCJ-02 offset immune) and Qualitative Spatial Reasoning (`OPPOSITE / CARDINAL / ADJACENT` extraction, `EAST ⊥ WEST` conflict repulsion, and OSM composition bridging) in `parse_entity.py` & `address_graph.py`.
 - **2026-12-11 (Phase 3 - Active Learning + Conformal Calibration)**: Added `scripts/calibrate_fusion.py` (`export-queue` + `fit` with 5-fold OOF L2 logistic meta-fusion and Split Conformal Prediction threshold $\hat{q}_{1-\alpha}$), integrated via `--calibrator` and `--export-al-queue` in `scripts/match_structured.py`.
 - **2026-12-11 (Phase 2.5 - Pinyin + Canonical Graph + Cascade Reranking)**: Upgraded `parse_entity.py` (prefix cleanup + `pypinyin` homophone tolerance), `address_graph.py` (homophone & substring AOI/road canonical node merging), and `match_structured.py` (`--rerank-mode cascade` default: ~4x faster than full CrossEncoder while preserving gray-zone precision).
 - **2026-12-11 (Phase 2 - Geocoding-Free Address Graph)**: Added `scripts/address_graph.py` and integrated into `scripts/match_structured.py`.

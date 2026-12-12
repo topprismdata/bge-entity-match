@@ -126,6 +126,14 @@ class OSMTopologyExtractor(osmium.SimpleHandler):
                 self.aoi_names.add(cname)
 
 
+def _bearing_to_8dir(dx_m: float, dy_m: float) -> str:
+    """Convert relative meter offset (dx=East, dy=North) to 8-wind cardinal direction."""
+    angle = (math.degrees(math.atan2(dy_m, dx_m)) + 360.0) % 360.0
+    dirs = ["E", "NE", "N", "NW", "W", "SW", "S", "SE"]
+    idx = int(((angle + 22.5) % 360.0) // 45.0)
+    return dirs[idx]
+
+
 def build_topology(pbf_path: str, bbox: Tuple[float, float, float, float], radius_m: float = 150.0) -> dict:
     t0 = time.time()
     handler = OSMTopologyExtractor(bbox)
@@ -193,6 +201,45 @@ def build_topology(pbf_path: str, bbox: Tuple[float, float, float, float], radiu
                         road_same_block[blist[i]].add(blist[j])
                         road_same_block[blist[j]].add(blist[i])
 
+    # 4. Directed Relative-Direction Edges between nearby OSM AOIs (< 300m):
+    #    Enables Qualitative Spatial Reasoning (QSR) composition:
+    #    (Store_A, EAST_MID, Ref) + OSM(AOI_B, EAST_MID, Ref) => Store_A == Store_B
+    #    Uses only relative (dx, dy) inside OSM -> 100% immune to GCJ-02 offset!
+    t_dir = time.time()
+    # Deduplicate AOIs by name (keep first representative point)
+    unique_aoi_pts: List[Tuple[str, Point]] = []
+    seen_aoi = set()
+    for aname, pt in handler.aoi_points:
+        if aname not in seen_aoi and len(aname) >= 2 and not re.search(r"[()（）]", aname):
+            seen_aoi.add(aname)
+            unique_aoi_pts.append((aname, pt))
+
+    aoi_pt_geoms = [pt for _, pt in unique_aoi_pts]
+    aoi_pt_names = [nm for nm, _ in unique_aoi_pts]
+    aoi_tree = STRtree(aoi_pt_geoms)
+    dir_buf_deg = 300.0 / 111320.0
+    aoi_dir_edges: Dict[str, List[List[str]]] = defaultdict(list)  # ref -> [[target_aoi, dir, dist_bin], ...]
+    n_dir_edges = 0
+    for i, (ref_name, ref_pt) in enumerate(unique_aoi_pts):
+        hits = aoi_tree.query(ref_pt.buffer(dir_buf_deg), predicate="intersects")
+        # Limit fan-out per landmark to top-15 nearest neighbors to keep JSON compact
+        cand_list = []
+        for j in hits:
+            j = int(j)
+            if j == i:
+                continue
+            tgt_pt = aoi_pt_geoms[j]
+            dx_m = (tgt_pt.x - ref_pt.x) * km_per_deg_lon * 1000.0
+            dy_m = (tgt_pt.y - ref_pt.y) * km_per_deg_lat * 1000.0
+            dist_m = math.hypot(dx_m, dy_m)
+            if 5.0 <= dist_m <= 300.0:
+                cand_list.append((dist_m, aoi_pt_names[j], _bearing_to_8dir(dx_m, dy_m)))
+        cand_list.sort(key=lambda x: x[0])
+        for dist_m, tgt_name, d8 in cand_list[:12]:
+            dbin = "near" if dist_m <= 100.0 else "mid"
+            aoi_dir_edges[ref_name].append([tgt_name, d8, dbin])
+            n_dir_edges += 1
+
     road_adj_out = {k: sorted(v) for k, v in sorted(road_adj.items())}
     road_block_out = {k: sorted(v) for k, v in sorted(road_same_block.items()) if v}
     aoi_roads_out = {k: sorted(v) for k, v in sorted(aoi_roads.items()) if v}
@@ -201,9 +248,9 @@ def build_topology(pbf_path: str, bbox: Tuple[float, float, float, float], radiu
     n_block_edges = sum(len(v) for v in road_block_out.values()) // 2
     n_aoi_edges = sum(len(v) for v in aoi_roads_out.values())
     print(
-        f"[OSM] Topology built in {time.time() - t0:.1f}s (blocks in {time.time() - t_blk:.1f}s) | "
-        f"valid_blocks={n_valid_blocks}, road-road={n_road_edges}, "
-        f"same-block(parallel)={n_block_edges}, aoi-road={n_aoi_edges}"
+        f"[OSM] Topology built in {time.time() - t0:.1f}s (blocks {time.time() - t_blk:.1f}s, "
+        f"dir {time.time() - t_dir:.1f}s) | valid_blocks={n_valid_blocks}, road-road={n_road_edges}, "
+        f"same-block={n_block_edges}, aoi-road={n_aoi_edges}, aoi-dir={n_dir_edges}"
     )
 
     return {
@@ -216,10 +263,12 @@ def build_topology(pbf_path: str, bbox: Tuple[float, float, float, float], radiu
             "road_road_edges": n_road_edges,
             "road_same_block_edges": n_block_edges,
             "aoi_road_edges": n_aoi_edges,
+            "aoi_dir_edges": n_dir_edges,
         },
         "road_adj": road_adj_out,
         "road_same_block": road_block_out,
         "aoi_roads": aoi_roads_out,
+        "aoi_dir_edges": dict(aoi_dir_edges),
     }
 
 
