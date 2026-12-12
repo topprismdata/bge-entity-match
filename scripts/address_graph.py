@@ -278,6 +278,8 @@ class AddressGraph:
         self.osm_scores: Dict[Tuple[int, int], float] = {}
         self.osm_scores_by_q: Dict[int, Dict[int, float]] = defaultdict(dict)
         self.osm_evidence: Dict[Tuple[int, int], str] = {}
+        # Tri-state spatial evidence: SUPPORTED / UNKNOWN / CONFLICT
+        self.osm_state: Dict[Tuple[int, int], str] = {}
 
         if osm_topology_path and Path(osm_topology_path).exists():
             self._inject_osm_topology(osm_topology_path)
@@ -416,23 +418,33 @@ class AddressGraph:
             if not matched_edges:
                 return None
 
-            # Check distinct OSM entity pairs when entity IDs are present
+            # R3-02: Strict non-conflicting road disambiguation (works for both multi-instance & single-instance IDs)
             distinct_eid_pairs = {(m[3], m[4]) for m in matched_edges if m[3] or m[4]}
             if len(distinct_eid_pairs) > 1:
-                # Try disambiguating using local road context of src (ref) or tgt (target)
                 disambiguated = []
                 for m in matched_edges:
                     ref_r = entity_id_roads.get(m[3], set())
                     tgt_r = entity_id_roads.get(m[4], set())
                     src_ok = bool(src_roads and ref_r and (src_roads & ref_r))
                     tgt_ok = bool(tgt_roads and tgt_r and (tgt_roads & tgt_r))
-                    if src_ok or tgt_ok:
+                    src_conflict = bool(src_roads and ref_r and not (src_roads & ref_r))
+                    tgt_conflict = bool(tgt_roads and tgt_r and not (tgt_roads & tgt_r))
+                    if (src_ok or tgt_ok) and not (src_conflict or tgt_conflict):
                         disambiguated.append(m)
                 dis_eids = {(m[3], m[4]) for m in disambiguated if m[3] or m[4]}
                 if len(dis_eids) == 1:
                     matched_edges = disambiguated
                 else:
-                    # Unresolved homonymous spatial ambiguity -> abstain rather than guessing!
+                    self.osm_ambiguity_abstentions += 1
+                    return None
+            elif len(distinct_eid_pairs) == 1:
+                # Even for a single entity pair, abstain if BOTH sides have known bordering roads and conflict
+                m0 = matched_edges[0]
+                ref_r = entity_id_roads.get(m0[3], set())
+                tgt_r = entity_id_roads.get(m0[4], set())
+                src_conflict = bool(src_roads and ref_r and not (src_roads & ref_r))
+                tgt_conflict = bool(tgt_roads and tgt_r and not (tgt_roads & tgt_r))
+                if src_conflict and tgt_conflict:
                     self.osm_ambiguity_abstentions += 1
                     return None
 
@@ -561,6 +573,7 @@ class AddressGraph:
                 self.osm_scores[(qi, ci)] = best_osm
                 self.osm_scores_by_q[qi][ci] = best_osm
                 self.osm_evidence[(qi, ci)] = best_ev
+                self.osm_state[(qi, ci)] = "SUPPORTED"
 
     def pair_score(self, qi: int, ci: int) -> float:
         """O(log nnz) sparse lookup for a single (qi, ci) pair without dense matrix materialization."""

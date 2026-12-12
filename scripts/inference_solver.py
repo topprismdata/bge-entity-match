@@ -70,32 +70,65 @@ def solve_assignment(
     if mode == "one_to_one":
         assigned = {}
         if is_sparse:
-            # Restrict Hungarian columns ONLY to active candidates present in sparse edges E
-            active_c_set = set()
+            # R3-03: Exact Connected-Component Decomposition over bipartite graph (Q, C_active, E >= unmatch_th).
+            # Because utility is additive and 1:1 constraints are independent across disconnected components,
+            # solving each component via Hungarian is mathematically IDENTICAL to global optimum while
+            # avoiding O(N^2) dense memory allocation!
+            q_adj: Dict[int, List[int]] = {}
+            c_adj: Dict[int, List[int]] = {}
             for qi in unique_q_idx:
-                for ci, sc in fused_utility.get(qi, {}).items():
-                    if sc >= unmatch_th:
-                        active_c_set.add(int(ci))
-            if not active_c_set:
-                return {qi: None for qi in unique_q_idx}
-            active_c = sorted(active_c_set)
-            c_to_col = {ci: idx for idx, ci in enumerate(active_c)}
-            n_ac = len(active_c)
-            cost_mat = np.full((n_uq, n_ac + n_uq), -1.0, dtype=np.float64)
-            # Virtual rejection columns carry +unmatch_th
-            cost_mat[:, n_ac:] = unmatch_th
-            for r_i, qi in enumerate(unique_q_idx):
-                for ci, sc in fused_utility.get(qi, {}).items():
-                    col = c_to_col.get(int(ci))
-                    if col is not None:
-                        cost_mat[r_i, col] = float(sc)
-            row_ind, col_ind = linear_sum_assignment(-cost_mat)
-            for r_i, col_i in zip(row_ind, col_ind):
-                qi = unique_q_idx[r_i]
-                if col_i < n_ac and cost_mat[r_i, col_i] >= unmatch_th:
-                    assigned[qi] = active_c[int(col_i)]
-                else:
+                valid_cs = [int(ci) for ci, sc in fused_utility.get(qi, {}).items() if sc >= unmatch_th]
+                if not valid_cs:
                     assigned[qi] = None
+                    continue
+                q_adj[qi] = valid_cs
+                for ci in valid_cs:
+                    c_adj.setdefault(ci, []).append(qi)
+
+            visited_q = set()
+            for start_q in q_adj:
+                if start_q in visited_q:
+                    continue
+                # BFS to collect one connected component (comp_q, comp_c)
+                comp_q: List[int] = []
+                comp_c_set = set()
+                queue = [start_q]
+                visited_q.add(start_q)
+                while queue:
+                    curr_q = queue.pop()
+                    comp_q.append(curr_q)
+                    for ci in q_adj[curr_q]:
+                        if ci not in comp_c_set:
+                            comp_c_set.add(ci)
+                            for nbr_q in c_adj.get(ci, ()):
+                                if nbr_q not in visited_q:
+                                    visited_q.add(nbr_q)
+                                    queue.append(nbr_q)
+
+                # Fast path: single-query component needs no matrix at all!
+                if len(comp_q) == 1:
+                    qi = comp_q[0]
+                    best_ci = max(q_adj[qi], key=lambda ci: fused_utility[qi][ci])
+                    assigned[qi] = best_ci
+                    continue
+
+                comp_c = sorted(comp_c_set)
+                c_to_col = {ci: idx for idx, ci in enumerate(comp_c)}
+                nq_k, nc_k = len(comp_q), len(comp_c)
+                cost_mat = np.full((nq_k, nc_k + nq_k), -1.0, dtype=np.float64)
+                cost_mat[:, nc_k:] = unmatch_th
+                for r_i, qi in enumerate(comp_q):
+                    for ci, sc in fused_utility.get(qi, {}).items():
+                        col = c_to_col.get(int(ci))
+                        if col is not None:
+                            cost_mat[r_i, col] = float(sc)
+                row_ind, col_ind = linear_sum_assignment(-cost_mat)
+                for r_i, col_i in zip(row_ind, col_ind):
+                    qi = comp_q[r_i]
+                    if col_i < nc_k and cost_mat[r_i, col_i] >= unmatch_th:
+                        assigned[qi] = comp_c[int(col_i)]
+                    else:
+                        assigned[qi] = None
             return assigned
         else:
             n_c = fused_utility.shape[1]

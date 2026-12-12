@@ -469,18 +469,31 @@ def test_r2_03_calibrator_overlap_and_fingerprint_fail_closed(tmp_path):
     ok, reason = validate_calibrator(cal_bad)
     assert not ok
 
-    # Fingerprint mismatch rejection
+    # Full PipelineManifest match vs mismatch rejection
+    full_fp = {
+        "model": "BAAI/bge-large-zh-v1.5",
+        "reranker": "BAAI/bge-reranker-v2-m3",
+        "rerank_mode": "cascade",
+        "solver": "one_to_one",
+        "ontology_hash": "abc123",
+        "osm_scope": "烟台市",
+        "osm_sha256": "deadbeef",
+        "topk_district": 10,
+        "topk_global": 10,
+        "unmatch_th": 0.62,
+        "feature_version": "v2.5",
+    }
     valid_cal = {
         "conformal_sla_enabled": True,
         "alpha": 0.02,
         "conformal_accept_th": 0.85,
         "reject_th": 0.35,
-        "pipeline_fingerprint": {"model": "BAAI/bge-large-zh-v1.5", "rerank_mode": "cascade", "solver": "one_to_one"},
+        "pipeline_fingerprint": dict(full_fp),
         "calibration_stats": {"independent_cal_split": True, "n_neg_cal": 60, "train_cal_overlap": 0},
     }
-    ok_match, _ = validate_calibrator(valid_cal, runtime_fingerprint={"model": "BAAI/bge-large-zh-v1.5", "rerank_mode": "cascade", "solver": "one_to_one"})
+    ok_match, _ = validate_calibrator(valid_cal, runtime_fingerprint=full_fp)
     assert ok_match
-    ok_diff, reason_diff = validate_calibrator(valid_cal, runtime_fingerprint={"model": "BAAI/bge-large-zh-v1.5", "rerank_mode": "off", "solver": "one_to_one"})
+    ok_diff, reason_diff = validate_calibrator(valid_cal, runtime_fingerprint={**full_fp, "rerank_mode": "off"})
     assert not ok_diff
     assert "fingerprint" in reason_diff.lower()
 
@@ -547,5 +560,86 @@ def test_r2_05_e2e_many_to_one_export_and_risk_states(tmp_path, monkeypatch):
     assert list(df_m["Candidate编码"]) == ["POS_100", "POS_100"]
     # Without a validated calibrator, risk state MUST be HEURISTIC_ACCEPT (never CERTIFIED_ACCEPT!)
     assert set(df_m["风险决策状态"]) == {"HEURISTIC_ACCEPT"}
-    assert int(df_rev.loc[0, "匹配Query数"]) == 2
+    assert int(df_rev.loc[0, "确认覆盖Query数"]) == 2
+    assert int(df_rev.loc[0, "待复核建议Query数"]) == 0
     assert "SFA_001" in str(df_rev.loc[0, "对应Query编码"]) and "SFA_002" in str(df_rev.loc[0, "对应Query编码"])
+    # Verify PipelineManifest sidecar emitted with all required keys
+    from calibrate_fusion import REQUIRED_MANIFEST_KEYS
+    manifest_p = out_xlsx.with_suffix(".xlsx.manifest.json")
+    assert manifest_p.exists()
+    manifest_data = json.loads(manifest_p.read_text(encoding="utf-8"))
+    for k in REQUIRED_MANIFEST_KEYS:
+        assert k in manifest_data
+
+
+def test_r3_01_partial_fingerprint_rejected_fail_closed():
+    """R3-01: A partial pipeline_fingerprint missing required keys MUST fail closed."""
+    partial_cal = {
+        "conformal_sla_enabled": True,
+        "alpha": 0.02,
+        "conformal_accept_th": 0.85,
+        "reject_th": 0.35,
+        "pipeline_fingerprint": {"model": "BAAI/bge-large-zh-v1.5"},
+        "calibration_stats": {"independent_cal_split": True, "n_neg_cal": 60, "train_cal_overlap": 0},
+    }
+    ok, reason = validate_calibrator(partial_cal, runtime_fingerprint={"model": "BAAI/bge-large-zh-v1.5"})
+    assert not ok
+    assert "missing required keys" in reason.lower()
+
+
+def test_r3_02_conflicting_road_context_blocks_qsr(tmp_path):
+    """R3-02: If src road matches instance A but tgt road conflicts with instance A, QSR must abstain."""
+    topo = {
+        "schema_version": "2.0",
+        "geographic_scope": "烟台市",
+        "road_adj": {},
+        "road_same_block": {},
+        "aoi_roads": {},
+        "multi_instance_aois": {
+            "实验小学": [
+                {"entity_id": "way:1001", "roads": ["滨海路"]},
+                {"entity_id": "way:9999", "roads": ["机场路"]},
+            ],
+            "万达广场": [
+                {"entity_id": "way:2001", "roads": ["滨海路"]},
+                {"entity_id": "way:8888", "roads": ["机场路"]},
+            ],
+        },
+        "aoi_dir_edges": {
+            "实验小学": [
+                ["万达广场", "E", "mid", "way:1001", "way:2001"],
+                ["万达广场", "E", "mid", "way:9999", "way:8888"],
+            ]
+        },
+    }
+    topo_file = tmp_path / "osm_conflict.json"
+    topo_file.write_text(json.dumps(topo, ensure_ascii=False), encoding="utf-8")
+
+    # Query is on 滨海路 (matches way:1001), Candidate is on 机场路 (conflicts with way:2001!) -> MUST ABSTAIN
+    q = [_make_entity(scope="烟台市", roads=["滨海路"], spatial_rels=[{"rel": "CARDINAL", "dir": "E", "dist": "mid", "ref": "实验小学"}])]
+    c = [_make_entity(scope="烟台市", roads=["机场路"], aois=["万达广场"])]
+    g = AddressGraph(q, c, osm_topology_path=str(topo_file))
+    assert g.pair_score(0, 0) == 0.0
+    assert g.osm_ambiguity_abstentions >= 1
+
+
+def test_r3_03_connected_component_hungarian_matches_dense_global():
+    """R3-03: Connected-component sparse Hungarian produces exact same global optimum as dense Hungarian."""
+    # Component 1: Q0, Q1 compete for C0, C1
+    # Component 2: Q2 isolated on C2
+    # Component 3: Q3 below threshold
+    dense = np.array([
+        [0.92, 0.70, 0.00, 0.00],
+        [0.88, 0.85, 0.00, 0.00],
+        [0.00, 0.00, 0.77, 0.00],
+        [0.00, 0.00, 0.00, 0.40],
+    ], dtype=np.float64)
+    sparse_edges = {
+        0: {0: 0.92, 1: 0.70},
+        1: {0: 0.88, 1: 0.85},
+        2: {2: 0.77},
+        3: {3: 0.40},
+    }
+    res_dense = solve_assignment(dense, [0, 1, 2, 3], unmatch_th=0.62, mode="one_to_one")
+    res_sparse = solve_assignment(sparse_edges, [0, 1, 2, 3], unmatch_th=0.62, mode="one_to_one")
+    assert res_sparse == res_dense == {0: 0, 1: 1, 2: 2, 3: None}

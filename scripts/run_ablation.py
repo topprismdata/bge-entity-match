@@ -267,12 +267,15 @@ def main():
         ("LOO (-OSM only, 1:1)", bge_slot_g, unmatch_th, "one_to_one"),
     ]
 
+    zero_slot = np.zeros_like(slot_mat)
     results = {}
     print("\n| Arm | TP | FP | FN | TN | Precision | Recall | F1 | Collisions | Auto-Accept | Auto-Err |")
     print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for name, mat, th, solver_mode in arms:
         assign = _expand_dups(solve_assignment(mat, unique_q_idx, th, mode=solver_mode))
-        ev = evaluate_predictions(assign, mat, slot_mat, q_parsed, c_parsed, gt_map, th, high_th)
+        # Pure lexical (E0) and pure BGE (E1) must NOT use slot_mat in their auto-accept gate
+        arm_slot = zero_slot if (name.startswith("E0:") or name.startswith("E1:")) else slot_mat
+        ev = evaluate_predictions(assign, mat, arm_slot, q_parsed, c_parsed, gt_map, th, high_th)
         results[name] = ev
         print(
             f"| {name} | {ev['tp']} | {ev['fp']} | {ev['fn']} | {ev['tn']} | "

@@ -40,7 +40,13 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from address_graph import AddressGraph
-from calibrate_fusion import export_al_queue, predict_calibrated_prob, validate_calibrator
+from calibrate_fusion import (
+    FEATURE_VERSION,
+    _sha256_file,
+    export_al_queue,
+    predict_calibrated_prob,
+    validate_calibrator,
+)
 from inference_solver import solve_assignment
 from parse_entity import (
     AddressParser,
@@ -453,8 +459,9 @@ def run_pipeline(args):
         if is_q_dup[qi]:
             assigned[qi] = assigned[seen_q[q_ids[qi]]]
 
-    # Build runtime pipeline fingerprint for R2-03 fail-closed calibrator binding
+    # Build complete PipelineManifest for R3-01 strict fail-closed calibrator binding
     ont_hash = hashlib.sha256(json.dumps(ontology, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+    osm_sha = _sha256_file(args.osm_topology) if (args.osm_topology and Path(args.osm_topology).exists()) else ""
     runtime_fp = {
         "model": args.model,
         "reranker": args.reranker if rerank_mode != "off" else "off",
@@ -462,6 +469,11 @@ def run_pipeline(args):
         "solver": args.solver,
         "ontology_hash": ont_hash,
         "osm_scope": addr_graph.osm_scope if addr_graph is not None else "",
+        "osm_sha256": osm_sha,
+        "topk_district": int(args.topk_district),
+        "topk_global": int(args.topk_global),
+        "unmatch_th": float(unmatch_th),
+        "feature_version": FEATURE_VERSION,
     }
 
     # Optional calibrated meta-fusion & Split Conformal Prediction SLA thresholds
@@ -632,34 +644,57 @@ def run_pipeline(args):
     df_match = pd.DataFrame(records)
     df_review = df_match[(df_match["匹配状态"] != "高置信匹配") | (df_match["复核说明"] != "")].copy()
 
-    # Reverse coverage view for candidates (R2-05: supports both 1:1 and N:1 many_to_one safely!)
-    valid_m = df_match[(df_match["Candidate编码"] != "") & (~df_match["复核说明"].str.contains("Query重复编码行", na=False))]
-    c_to_q_groups: Dict[str, List[dict]] = {}
-    for _, mrow in valid_m.iterrows():
-        c_to_q_groups.setdefault(str(mrow["Candidate编码"]), []).append(mrow.to_dict())
+    # Reverse coverage view for candidates (R3-04: excludes REJECTED; separates confirmed vs review!)
+    non_dup = df_match[(df_match["Candidate编码"] != "") & (~df_match["复核说明"].str.contains("Query重复编码行", na=False))]
+    confirmed_m = non_dup[non_dup["风险决策状态"].isin(["CERTIFIED_ACCEPT", "HEURISTIC_ACCEPT"])]
+    review_m = non_dup[non_dup["风险决策状态"] == "REVIEW_REQUIRED"]
+
+    c_to_confirmed: Dict[str, List[dict]] = {}
+    for _, mrow in confirmed_m.iterrows():
+        c_to_confirmed.setdefault(str(mrow["Candidate编码"]), []).append(mrow.to_dict())
+    c_to_review: Dict[str, List[dict]] = {}
+    for _, mrow in review_m.iterrows():
+        c_to_review.setdefault(str(mrow["Candidate编码"]), []).append(mrow.to_dict())
 
     rev_rows = []
     for _, row in c_df_raw.iterrows():
         cid = row["_norm_id"]
-        mlist = c_to_q_groups.get(cid, [])
+        conf_list = c_to_confirmed.get(cid, [])
+        rev_list = c_to_review.get(cid, [])
+        all_active = conf_list + rev_list
+        if len(conf_list) == 1 and not rev_list:
+            rev_status = conf_list[0]["风险决策状态"]
+        elif len(conf_list) > 1:
+            rev_status = f"多对一确认({len(conf_list)}条)"
+        elif conf_list and rev_list:
+            rev_status = f"确认({len(conf_list)})+待复核({len(rev_list)})"
+        elif rev_list:
+            rev_status = f"仅待复核({len(rev_list)}条)"
+        else:
+            rev_status = "未覆盖"
         rev_rows.append({
-            "匹配状态": mlist[0]["匹配状态"] if len(mlist) == 1 else (f"多对一匹配({len(mlist)}条)" if mlist else "未匹配"),
-            "匹配Query数": len(mlist),
+            "覆盖状态": rev_status,
+            "确认覆盖Query数": len(conf_list),
+            "待复核建议Query数": len(rev_list),
             "Candidate门店名称": "" if pd.isna(row.get(args.c_name)) else row.get(args.c_name),
-            "对应Query门店名称": " ; ".join(str(m["Query门店名称"]) for m in mlist),
+            "对应Query门店名称": " ; ".join(str(m["Query门店名称"]) for m in all_active),
             "Candidate地址": "" if pd.isna(row.get(args.c_addr)) else row.get(args.c_addr),
-            "对应Query地址": " ; ".join(str(m["Query地址"]) for m in mlist),
+            "对应Query地址": " ; ".join(str(m["Query地址"]) for m in all_active),
             "Candidate区县": normalize_district(row.get(args.c_district, ""), ontology) if args.c_district and args.c_district in c_df_raw.columns else "",
-            "对应Query区县": " ; ".join(dict.fromkeys(str(m["Query区县"]) for m in mlist if m["Query区县"])),
-            "结构化槽位命中证据": " ; ".join(str(m["结构化槽位命中证据"]) for m in mlist if m["结构化槽位命中证据"]),
+            "对应Query区县": " ; ".join(dict.fromkeys(str(m["Query区县"]) for m in all_active if m["Query区县"])),
+            "结构化槽位命中证据": " ; ".join(str(m["结构化槽位命中证据"]) for m in all_active if m["结构化槽位命中证据"]),
             "Candidate行号": int(row["_orig_row"]),
             "Candidate编码": cid,
-            "对应Query编码": " ; ".join(str(m["Query编码"]) for m in mlist),
+            "对应Query编码": " ; ".join(str(m["Query编码"]) for m in all_active),
         })
     df_rev = pd.DataFrame(rev_rows)
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    # Auto-emit PipelineManifest sidecar for seamless `calibrate_fusion.py fit --manifest` binding
+    manifest_path = out_path.with_suffix(out_path.suffix + ".manifest.json")
+    with open(manifest_path, "w", encoding="utf-8") as mf:
+        json.dump(runtime_fp, mf, ensure_ascii=False, indent=2)
     if out_path.suffix.lower() == ".csv":
         df_match.to_csv(out_path, index=False, encoding="utf-8-sig")
     else:

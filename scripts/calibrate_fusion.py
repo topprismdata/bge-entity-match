@@ -37,6 +37,22 @@ from openpyxl.styles import Alignment, Font, PatternFill
 import pandas as pd
 
 
+FEATURE_VERSION = "v2.5"
+
+REQUIRED_MANIFEST_KEYS = (
+    "model",
+    "reranker",
+    "rerank_mode",
+    "solver",
+    "ontology_hash",
+    "osm_scope",
+    "osm_sha256",
+    "topk_district",
+    "topk_global",
+    "unmatch_th",
+    "feature_version",
+)
+
 FEATURE_COLS = [
     "槽位结构分",
     "图结构分",
@@ -277,10 +293,13 @@ def validate_calibrator(
         cal_fp = calibrator.get("pipeline_fingerprint")
         if not isinstance(cal_fp, dict) or not cal_fp:
             return False, "Calibrator missing required pipeline_fingerprint binding."
+        missing = [k for k in REQUIRED_MANIFEST_KEYS if k not in cal_fp]
+        if missing:
+            return False, f"Calibrator pipeline_fingerprint missing required keys: {missing}."
         mismatches = []
-        for k, v in runtime_fingerprint.items():
-            if k in cal_fp and cal_fp[k] != v:
-                mismatches.append(f"{k}: cal={cal_fp[k]!r} vs runtime={v!r}")
+        for k in REQUIRED_MANIFEST_KEYS:
+            if k in runtime_fingerprint and cal_fp[k] != runtime_fingerprint[k]:
+                mismatches.append(f"{k}: cal={cal_fp[k]!r} vs runtime={runtime_fingerprint[k]!r}")
         if mismatches:
             return False, "Pipeline fingerprint mismatch (" + "; ".join(mismatches) + ")."
     return True, "OK"
@@ -380,6 +399,7 @@ def main():
     p_fit = sub.add_parser("fit", help="Fit meta-fusion on --train-labeled and calibrate on --cal-labeled")
     p_fit.add_argument("--train-labeled", required=True, help="Labeled training split for meta-fusion weights")
     p_fit.add_argument("--cal-labeled", required=True, help="Independent random hold-out calibration split")
+    p_fit.add_argument("--manifest", default=None, help="Path to *.manifest.json emitted by match_structured.py")
     p_fit.add_argument("--label-col", default="人工判定(1匹配/0不匹配)")
     p_fit.add_argument("--alpha", type=float, default=0.02, help="Target Type-I FPR bound among non-matches")
     p_fit.add_argument("--output", required=True)
@@ -388,9 +408,13 @@ def main():
     if args.cmd == "export-queue":
         export_al_queue(args.match_xlsx, args.output, n=args.n)
     elif args.cmd == "fit":
+        fp = None
+        if args.manifest and Path(args.manifest).exists():
+            with open(args.manifest, "r", encoding="utf-8") as mf:
+                fp = json.load(mf)
         fit_and_save_calibrator(
             args.train_labeled, args.cal_labeled, args.output,
-            alpha=args.alpha, label_col=args.label_col,
+            alpha=args.alpha, label_col=args.label_col, pipeline_fingerprint=fp,
         )
 
 
