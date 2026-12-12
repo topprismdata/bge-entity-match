@@ -264,6 +264,7 @@ class AddressGraph:
         with open(topo_path, "r", encoding="utf-8") as f:
             topo = json.load(f)
         road_adj = {k: set(v) for k, v in topo.get("road_adj", {}).items()}
+        road_same_block = {k: set(v) for k, v in topo.get("road_same_block", {}).items()}
         aoi_roads_raw = topo.get("aoi_roads", {})
         # Build canonical AOI stem -> bordering roads map
         aoi_roads: Dict[str, set] = {}
@@ -288,17 +289,26 @@ class AddressGraph:
                 # 1. Road <-> Road intersection in OSM (different roads that physically cross!)
                 for qr in q_roads:
                     adj_q = road_adj.get(qr)
-                    if not adj_q:
-                        continue
-                    for cr in c_roads:
-                        if cr != qr and cr in adj_q:
-                            deg_q = max(1, len(adj_q))
-                            deg_c = max(1, len(road_adj.get(cr, [1])))
-                            # Hub-damped score in [0.12, 0.45]
-                            sc = min(0.45, max(0.12, 1.2 / np.sqrt(deg_q * deg_c)))
-                            if sc > best_osm:
-                                best_osm = sc
-                                best_ev = f"OSM路口({qr}×{cr})"
+                    if adj_q:
+                        for cr in c_roads:
+                            if cr != qr and cr in adj_q:
+                                deg_q = max(1, len(adj_q))
+                                deg_c = max(1, len(road_adj.get(cr, [1])))
+                                sc = min(0.45, max(0.12, 1.2 / np.sqrt(deg_q * deg_c)))
+                                if sc > best_osm:
+                                    best_osm = sc
+                                    best_ev = f"OSM路口({qr}×{cr})"
+                    # 1b. Same Street-Block Hyperedge (bridges parallel dual-frontage roads!)
+                    blk_q = road_same_block.get(qr)
+                    if blk_q:
+                        for cr in c_roads:
+                            if cr != qr and cr in blk_q:
+                                deg_q = max(1, len(blk_q))
+                                deg_c = max(1, len(road_same_block.get(cr, [1])))
+                                sc = min(0.38, max(0.12, 1.0 / np.sqrt(deg_q * deg_c)))
+                                if sc > best_osm:
+                                    best_osm = sc
+                                    best_ev = f"OSM同街区({qr}∥{cr})"
 
                 # 2. AOI <-> Road bordering in OSM
                 for qa in q_aois:

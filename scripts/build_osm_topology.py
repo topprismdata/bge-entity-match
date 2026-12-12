@@ -30,6 +30,7 @@ from typing import Dict, List, Set, Tuple
 import numpy as np
 import osmium
 from shapely.geometry import LineString, Point
+from shapely.ops import polygonize, unary_union
 from shapely.strtree import STRtree
 
 
@@ -58,6 +59,8 @@ class OSMTopologyExtractor(osmium.SimpleHandler):
         self.node_roads: Dict[int, Set[str]] = defaultdict(set)
         # List of (road_name, LineString) for spatial indexing
         self.road_geoms: List[Tuple[str, LineString]] = []
+        # All highway lines (including unnamed connectors) for closed Street Block polygonization
+        self.all_highway_lines: List[LineString] = []
         # List of (aoi_name, Point) for AOI-to-road proximity
         self.aoi_points: List[Tuple[str, Point]] = []
         self.road_names: Set[str] = set()
@@ -84,8 +87,9 @@ class OSMTopologyExtractor(osmium.SimpleHandler):
 
     def way(self, w):
         tags = w.tags
+        is_highway = "highway" in tags
         name = tags.get("name") or tags.get("name:zh")
-        if not name:
+        if not name and not is_highway:
             return
         coords = []
         node_ids = []
@@ -100,14 +104,19 @@ class OSMTopologyExtractor(osmium.SimpleHandler):
         if not in_box or len(coords) < 2:
             return
 
-        if "highway" in tags:
-            rname = clean_osm_road(name)
-            if len(rname) >= 2:
-                self.road_names.add(rname)
-                for nid in node_ids:
-                    self.node_roads[nid].add(rname)
-                self.road_geoms.append((rname, LineString(coords)))
-        elif any(k in tags for k in ("landuse", "building", "shop", "amenity", "leisure", "place", "tourism")):
+        if is_highway:
+            hw_type = tags.get("highway", "")
+            # Exclude footpaths/steps/cycleways from urban block boundaries
+            if hw_type not in ("footway", "path", "steps", "cycleway", "pedestrian", "corridor"):
+                self.all_highway_lines.append(LineString(coords))
+            if name:
+                rname = clean_osm_road(name)
+                if len(rname) >= 2:
+                    self.road_names.add(rname)
+                    for nid in node_ids:
+                        self.node_roads[nid].add(rname)
+                    self.road_geoms.append((rname, LineString(coords)))
+        elif name and any(k in tags for k in ("landuse", "building", "shop", "amenity", "leisure", "place", "tourism")):
             cname = clean_osm_aoi(name)
             if len(cname) >= 2:
                 # Centroid of polygon/way in WGS-84
@@ -154,12 +163,48 @@ def build_topology(pbf_path: str, bbox: Tuple[float, float, float, float], radiu
         for idx in hit_idxs:
             aoi_roads[aoi_name].add(road_line_names[int(idx)])
 
+    # 3. Street Block Hyperedges (HGI KDD 2023 / HygMap IJCAI):
+    #    Polygonize OSM road network into closed urban blocks (0.005 km^2 ~ 1.0 km^2).
+    #    Two parallel roads bounding the same commercial/residential block share a hyperedge!
+    t_blk = time.time()
+    km_per_deg_lat = 111.32
+    km_per_deg_lon = 111.32 * math.cos(math.radians(mid_lat))
+    deg2_to_km2 = km_per_deg_lat * km_per_deg_lon
+    block_buf_deg = 25.0 / 111320.0
+
+    merged_net = unary_union(handler.all_highway_lines)
+    raw_blocks = list(polygonize(merged_net))
+    road_same_block: Dict[str, Set[str]] = defaultdict(set)
+    n_valid_blocks = 0
+    for poly in raw_blocks:
+        area_km2 = poly.area * deg2_to_km2
+        if not (0.005 <= area_km2 <= 1.0):
+            continue
+        n_valid_blocks += 1
+        b_roads = set()
+        for idx in tree.query(poly.buffer(block_buf_deg), predicate="intersects"):
+            b_roads.add(road_line_names[int(idx)])
+        if 2 <= len(b_roads) <= 12:
+            blist = sorted(b_roads)
+            for i in range(len(blist)):
+                for j in range(i + 1, len(blist)):
+                    # Only record same-block relation when not already direct 1-hop intersection
+                    if blist[j] not in road_adj.get(blist[i], ()):
+                        road_same_block[blist[i]].add(blist[j])
+                        road_same_block[blist[j]].add(blist[i])
+
     road_adj_out = {k: sorted(v) for k, v in sorted(road_adj.items())}
+    road_block_out = {k: sorted(v) for k, v in sorted(road_same_block.items()) if v}
     aoi_roads_out = {k: sorted(v) for k, v in sorted(aoi_roads.items()) if v}
 
     n_road_edges = sum(len(v) for v in road_adj_out.values()) // 2
+    n_block_edges = sum(len(v) for v in road_block_out.values()) // 2
     n_aoi_edges = sum(len(v) for v in aoi_roads_out.values())
-    print(f"[OSM] Topology built in {time.time() - t0:.1f}s | road-road edges={n_road_edges}, aoi-road edges={n_aoi_edges}")
+    print(
+        f"[OSM] Topology built in {time.time() - t0:.1f}s (blocks in {time.time() - t_blk:.1f}s) | "
+        f"valid_blocks={n_valid_blocks}, road-road={n_road_edges}, "
+        f"same-block(parallel)={n_block_edges}, aoi-road={n_aoi_edges}"
+    )
 
     return {
         "bbox": list(bbox),
@@ -167,10 +212,13 @@ def build_topology(pbf_path: str, bbox: Tuple[float, float, float, float], radiu
         "stats": {
             "unique_roads": len(handler.road_names),
             "unique_aois": len(handler.aoi_names),
+            "valid_street_blocks": n_valid_blocks,
             "road_road_edges": n_road_edges,
+            "road_same_block_edges": n_block_edges,
             "aoi_road_edges": n_aoi_edges,
         },
         "road_adj": road_adj_out,
+        "road_same_block": road_block_out,
         "aoi_roads": aoi_roads_out,
     }
 
