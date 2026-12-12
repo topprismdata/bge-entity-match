@@ -49,11 +49,15 @@ NODE_TYPE_WEIGHT = {
 }
 
 
-def _clean_aoi_node(val: str) -> str:
-    """Strip leading road/house-number/region prefix and generic trailing suffixes from AOI names."""
+def _clean_aoi_node(val: str, strip_prefixes: Optional[List[str]] = None) -> str:
+    """Strip leading road/house-number/region prefix (config-driven, zero hardcoded cities) and generic suffixes."""
     s = re.sub(r"^.*?(?:大街|大道|路|街)\d*(?:-\d+)?(?:号|#|附\d+号?)?", "", val).strip()
     s = s or val.strip()
-    s = re.sub(r"^(?:烟台|蓬莱|龙口|栖霞|牟平|福山|莱山|芝罘|高新区|开发区)+", "", s).strip() or s
+    if strip_prefixes:
+        for pref in sorted(strip_prefixes, key=len, reverse=True):
+            if pref and s.startswith(pref) and len(s) - len(pref) >= 2:
+                s = s[len(pref):].strip()
+    s = re.sub(r"^(?:高新区|开发区)+", "", s).strip() or s
     s = re.sub(r"(?:社区|小区|广场|城市广场|商业广场|会所|驻地|镇|街道)$", "", s).strip()
     return s if len(s) >= 2 else val.strip()
 
@@ -66,27 +70,34 @@ def _road_stem(r: str) -> str:
     return ""
 
 
-def _extract_anchor_nodes(parsed: Dict[str, Any]) -> List[Tuple[str, str]]:
-    """Extract typed spatial anchor nodes from a parsed store record."""
-    nodes: List[Tuple[str, str]] = []
+def _extract_anchor_nodes(
+    parsed: Dict[str, Any],
+    strip_prefixes: Optional[List[str]] = None,
+) -> List[Tuple[str, str, str]]:
+    """
+    Extract spatially scoped anchor nodes: (ntype, geographic_scope, canonical_val).
+    Scoping by city/region prevents cross-city false collisions such as
+    ('ROAD', '上海市', '人民路') vs ('ROAD', '烟台市', '人民路').
+    """
+    nodes: List[Tuple[str, str, str]] = []
     seen = set()
+    scope = (parsed.get("scope") or parsed.get("city") or "DEFAULT_SCOPE").strip()
 
-    def add(ntype: str, val: str):
+    def add(ntype: str, val: str, node_scope: str = scope):
         v = (val or "").strip()
         if not v:
             return
-        key = (ntype, v)
+        key = (ntype, node_scope, v)
         if key not in seen:
             seen.add(key)
             nodes.append(key)
 
-    # AOIs & branch landmarks share the AOI namespace with normalized canonical stems
     for a in parsed.get("aois", []):
         if len(a) >= 2:
-            add("AOI", _clean_aoi_node(a))
+            add("AOI", _clean_aoi_node(a, strip_prefixes))
     for b in parsed.get("branch_locs", []):
         if len(b) >= 2:
-            add("AOI", _clean_aoi_node(b))
+            add("AOI", _clean_aoi_node(b, strip_prefixes))
 
     roads = parsed.get("roads", [])
     nums = parsed.get("house_nums", [])
@@ -112,54 +123,56 @@ def _extract_anchor_nodes(parsed: Dict[str, Any]) -> List[Tuple[str, str]]:
     return nodes
 
 
-def _canonicalize_graph_nodes(all_store_nodes: List[List[Tuple[str, str]]]) -> List[List[Tuple[str, str]]]:
+def _canonicalize_graph_nodes(
+    all_store_nodes: List[List[Tuple[str, str, str]]]
+) -> List[List[Tuple[str, str, str]]]:
     """
-    Merge homophone & substring-contained AOI/ROAD anchor nodes across the graph
-    (e.g., 马各庄 == 马格庄, 力高 ⊂ 力高阳光海岸, 万科 ⊂ 烟台万科).
+    Merge homophone & substring-contained AOI/ROAD anchor nodes strictly WITHIN
+    the same geographic_scope (never merging across different cities!).
     """
-    # 1. Homophone merging via toneless pinyin for AOI & ROAD
-    py_canon: Dict[Tuple[str, str], str] = {}
+    py_canon: Dict[Tuple[str, str, str], str] = {}
     for nodes in all_store_nodes:
-        for ntype, val in nodes:
+        for ntype, scope, val in nodes:
             if ntype in ("AOI", "ROAD") and len(val) >= 2:
                 py = _to_py(val)
-                if py and (ntype, py) not in py_canon:
-                    py_canon[(ntype, py)] = val
+                if py and (ntype, scope, py) not in py_canon:
+                    py_canon[(ntype, scope, py)] = val
 
-    # 2. Collect unique AOI stems for substring linking (shorter canonical stem >= 2 chars)
-    aoi_vals = sorted({
-        py_canon.get(("AOI", _to_py(v)), v)
-        for nodes in all_store_nodes
-        for t, v in nodes if t == "AOI" and len(v) >= 2
-    }, key=len)
-
-    # Link longer AOI (e.g., 力高阳光海岸) to shorter AOI stem (e.g., 力高) if contained
-    aoi_parents: Dict[str, List[str]] = {}
-    for long_v in aoi_vals:
-        if len(long_v) <= 2:
-            continue
-        for short_v in aoi_vals:
-            if len(short_v) >= len(long_v):
-                break
-            if len(short_v) >= 2 and short_v in long_v and not short_v.isdigit():
-                aoi_parents.setdefault(long_v, []).append(short_v)
-
-    merged: List[List[Tuple[str, str]]] = []
+    # Group unique AOI stems by scope
+    scope_aois: Dict[str, List[str]] = {}
     for nodes in all_store_nodes:
-        out: List[Tuple[str, str]] = []
+        for ntype, scope, val in nodes:
+            if ntype == "AOI" and len(val) >= 2:
+                canon = py_canon.get(("AOI", scope, _to_py(val)), val)
+                scope_aois.setdefault(scope, []).append(canon)
+
+    aoi_parents: Dict[Tuple[str, str], List[str]] = {}
+    for scope, vals in scope_aois.items():
+        uniq = sorted(set(vals), key=len)
+        for long_v in uniq:
+            if len(long_v) <= 2:
+                continue
+            for short_v in uniq:
+                if len(short_v) >= len(long_v):
+                    break
+                if len(short_v) >= 2 and short_v in long_v and not short_v.isdigit():
+                    aoi_parents.setdefault((scope, long_v), []).append(short_v)
+
+    merged: List[List[Tuple[str, str, str]]] = []
+    for nodes in all_store_nodes:
+        out: List[Tuple[str, str, str]] = []
         seen = set()
-        for ntype, val in nodes:
+        for ntype, scope, val in nodes:
             if ntype in ("AOI", "ROAD") and len(val) >= 2:
-                py = _to_py(val)
-                val = py_canon.get((ntype, py), val)
-            if (ntype, val) not in seen:
-                seen.add((ntype, val))
-                out.append((ntype, val))
-            if ntype == "AOI" and val in aoi_parents:
-                for p in aoi_parents[val][:2]:
-                    if ("AOI", p) not in seen:
-                        seen.add(("AOI", p))
-                        out.append(("AOI", p))
+                val = py_canon.get((ntype, scope, _to_py(val)), val)
+            if (ntype, scope, val) not in seen:
+                seen.add((ntype, scope, val))
+                out.append((ntype, scope, val))
+            if ntype == "AOI" and (scope, val) in aoi_parents:
+                for p in aoi_parents[(scope, val)][:2]:
+                    if ("AOI", scope, p) not in seen:
+                        seen.add(("AOI", scope, p))
+                        out.append(("AOI", scope, p))
         merged.append(out)
     return merged
 
@@ -175,36 +188,38 @@ class AddressGraph:
         q_parsed: List[Dict[str, Any]],
         c_parsed: List[Dict[str, Any]],
         osm_topology_path: Optional[str] = None,
+        strip_prefixes: Optional[List[str]] = None,
     ):
         self.n_q = len(q_parsed)
         self.n_c = len(c_parsed)
         self.n_stores = self.n_q + self.n_c
+        self.strip_prefixes = strip_prefixes or []
 
-        # 1. Extract & canonicalize anchor nodes (homophone + substring merging)
-        raw_store_nodes: List[List[Tuple[str, str]]] = [
-            _extract_anchor_nodes(p) for p in q_parsed
+        # 1. Extract & canonicalize spatially scoped anchor nodes (ntype, scope, val)
+        raw_store_nodes: List[List[Tuple[str, str, str]]] = [
+            _extract_anchor_nodes(p, self.strip_prefixes) for p in q_parsed
         ] + [
-            _extract_anchor_nodes(p) for p in c_parsed
+            _extract_anchor_nodes(p, self.strip_prefixes) for p in c_parsed
         ]
         all_store_nodes = _canonicalize_graph_nodes(raw_store_nodes)
 
-        # 2. Compute document frequency & IDF for each anchor node
+        # 2. Compute document frequency & IDF for each scoped anchor node
         df = Counter()
         for nodes in all_store_nodes:
             for key in nodes:
                 df[key] += 1
 
-        self.anchor_to_idx: Dict[Tuple[str, str], int] = {
+        self.anchor_to_idx: Dict[Tuple[str, str, str], int] = {
             k: i for i, k in enumerate(df.keys())
         }
-        self.idx_to_anchor: List[Tuple[str, str]] = list(df.keys())
+        self.idx_to_anchor: List[Tuple[str, str, str]] = list(df.keys())
         n_anchors = len(self.anchor_to_idx)
 
         # 3. Build store-to-anchor sparse matrix W (n_stores x n_anchors)
         rows, cols, vals = [], [], []
         for si, nodes in enumerate(all_store_nodes):
             for key in nodes:
-                ntype, _ = key
+                ntype, _scope, _val = key
                 ai = self.anchor_to_idx[key]
                 idf = np.log((self.n_stores + 1.0) / (df[key] + 1.0)) + 1.0
                 w = NODE_TYPE_WEIGHT.get(ntype, 1.0) * idf
@@ -221,21 +236,15 @@ class AddressGraph:
         self.W_norm = inv_norms @ W
 
         # 4. 2-hop store-to-store similarity: S2 = W_norm @ W_norm.T
-        #    (shared AOI/Road/Road+Num/Town with IDF weighting)
         S2 = (self.W_norm @ self.W_norm.T).tocsr()
 
-        # 5. Damped 4-hop propagation via anchor co-occurrence (bridges dual-frontage roads!)
-        #    Normalize anchor-to-store transitions to prevent hub explosion
-        col_norms = np.sqrt(np.asarray(W.power(2).sum(axis=0)).ravel())
-        col_norms[col_norms == 0] = 1.0
-        A_norm = W @ sparse.diags(1.0 / col_norms)
-        # Anchor-anchor co-occurrence (zero out DIST to prevent district-wide diffusion)
-        non_dist_mask = np.array([0.0 if t == "DIST" else 1.0 for t, _ in self.idx_to_anchor], dtype=np.float64)
-        A_nodist = A_norm @ sparse.diags(non_dist_mask)
-        # 2-hop through non-district anchors -> 4-hop store-store affinity
+        # 5. Damped 4-hop propagation via non-district anchor co-occurrence
+        #    Note: preserve IDF & NodeType weights by using row-normalized W_norm instead of
+        #    column-normalizing W (which would cancel uniform per-column IDF*NodeType factors).
+        non_dist_mask = np.array([0.0 if t == "DIST" else 1.0 for t, _, _ in self.idx_to_anchor], dtype=np.float64)
+        A_nodist = self.W_norm @ sparse.diags(non_dist_mask)
         S_nodist = (A_nodist @ A_nodist.T).tocsr()
         S_nodist.setdiag(0.0)
-        # Row-normalize S_nodist before squaring
         s_row = np.asarray(S_nodist.sum(axis=1)).ravel()
         s_row[s_row == 0] = 1.0
         P = sparse.diags(1.0 / s_row) @ S_nodist
@@ -272,28 +281,33 @@ class AddressGraph:
         # Build canonical ref_stem -> list of (tgt_stem, dir, dist_bin)
         aoi_dir: Dict[str, List[Tuple[str, str, str]]] = {}
         for ref_k, nbrs in aoi_dir_raw.items():
-            ref_c = _clean_aoi_node(ref_k)
-            items = [(_clean_aoi_node(t), d, db) for t, d, db in nbrs]
+            ref_c = _clean_aoi_node(ref_k, self.strip_prefixes)
+            items = [(_clean_aoi_node(t, self.strip_prefixes), d, db) for t, d, db in nbrs]
             aoi_dir.setdefault(ref_k, []).extend(items)
             if ref_c and len(ref_c) >= 2 and ref_c != ref_k:
                 aoi_dir.setdefault(ref_c, []).extend(items)
         # Build canonical AOI stem -> bordering roads map
         aoi_roads: Dict[str, set] = {}
         for k, v in aoi_roads_raw.items():
-            ck = _clean_aoi_node(k)
+            ck = _clean_aoi_node(k, self.strip_prefixes)
             if len(k) >= 2 and not re.search(r"[()（）]", k):
                 aoi_roads.setdefault(k, set()).update(v)
             if ck and len(ck) >= 2 and not re.search(r"[()（）]", ck) and ck not in ("店", "超市", "广场", "小区"):
                 aoi_roads.setdefault(ck, set()).update(v)
 
         for qi in range(self.n_q):
-            q_roads = [v for t, v in self.q_nodes[qi] if t == "ROAD"]
-            q_aois = [v for t, v in self.q_nodes[qi] if t == "AOI"]
+            q_roads = [v for t, _, v in self.q_nodes[qi] if t == "ROAD"]
+            q_aois = [v for t, _, v in self.q_nodes[qi] if t == "AOI"]
+            q_scopes = {sc for _, sc, _ in self.q_nodes[qi]}
             if not q_roads and not q_aois:
                 continue
             for ci in range(self.n_c):
-                c_roads = [v for t, v in self.c_nodes[ci] if t == "ROAD"]
-                c_aois = [v for t, v in self.c_nodes[ci] if t == "AOI"]
+                c_scopes = {sc for _, sc, _ in self.c_nodes[ci]}
+                # Never bridge two stores from different geographic scopes via OSM names
+                if q_scopes and c_scopes and not (q_scopes & c_scopes):
+                    continue
+                c_roads = [v for t, _, v in self.c_nodes[ci] if t == "ROAD"]
+                c_aois = [v for t, _, v in self.c_nodes[ci] if t == "AOI"]
                 best_osm = 0.0
                 best_ev = ""
 
@@ -341,27 +355,35 @@ class AddressGraph:
                                     best_osm = sc
                                     best_ev = f"OSM临街({ca}↔{qr})"
 
-                # 3. Qualitative Spatial Reasoning (QSR) composition via OSM directed edges:
-                #    e.g., (q, EAST/OPPOSITE, Ref) + OSM(TargetAOI, EAST/near, Ref) & TargetAOI in c_aois
+                # 3. Qualitative Spatial Reasoning (QSR) compatibility via OSM directed edges
+                #    (spatial compatibility evidence — NOT identity equivalence):
                 def _check_qsr_bridge(rels, target_aois):
                     nonlocal best_osm, best_ev
                     for sr in rels:
-                        ref_c = _clean_aoi_node(sr.get("ref", ""))
+                        ref_c = _clean_aoi_node(sr.get("ref", ""), self.strip_prefixes)
                         nbrs = aoi_dir.get(sr.get("ref", "")) or aoi_dir.get(ref_c)
                         if not nbrs:
                             continue
                         for tgt_stem, d8, dbin in nbrs:
                             if any(tgt_stem == ta or (len(tgt_stem) >= 2 and tgt_stem in ta) for ta in target_aois):
                                 if sr["rel"] == "CARDINAL" and sr["dir"] == d8:
-                                    sc = 0.44
+                                    # Check distance bucket compatibility too!
+                                    req_dist = sr.get("dist", "unspecified")
+                                    if req_dist in ("unspecified", dbin):
+                                        sc = 0.42
+                                        if sc > best_osm:
+                                            best_osm = sc
+                                            best_ev = f"OSM方位兼容({tgt_stem}在{ref_c}{d8}/{dbin})"
+                                elif sr["rel"] == "OPPOSITE" and dbin == "near":
+                                    sc = 0.36
                                     if sc > best_osm:
                                         best_osm = sc
-                                        best_ev = f"OSM方位推理({tgt_stem}在{ref_c}{d8})"
-                                elif sr["rel"] in ("OPPOSITE", "ADJACENT") and dbin == "near":
-                                    sc = 0.40
+                                        best_ev = f"OSM对面兼容({tgt_stem}对面{ref_c})"
+                                elif sr["rel"] == "ADJACENT" and dbin == "near":
+                                    sc = 0.34
                                     if sc > best_osm:
                                         best_osm = sc
-                                        best_ev = f"OSM近邻推理({tgt_stem}近{ref_c})"
+                                        best_ev = f"OSM相邻兼容({tgt_stem}邻{ref_c})"
 
                 if self.q_srels[qi] and c_aois:
                     _check_qsr_bridge(self.q_srels[qi], c_aois)
@@ -392,4 +414,4 @@ class AddressGraph:
         if not common:
             return ""
         common.sort(key=lambda k: (-NODE_TYPE_WEIGHT.get(k[0], 1.0), self.df[k]))
-        return ", ".join(f"{t}:{v}" for t, v in common[:max_items])
+        return ", ".join(f"{t}:{v}" for t, _sc, v in common[:max_items])

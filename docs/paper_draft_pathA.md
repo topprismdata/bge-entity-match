@@ -18,7 +18,7 @@
 
 Cross-system Point-of-Interest (POI) and retail store entity resolution (ER) is a foundational data integration task for FMCG supply chains, omnichannel retail analytics, and local-life platforms. Existing geospatial ER pipelines predominantly rely on external geocoding APIs to project textual addresses into geographic coordinates for spatial blocking and distance-based matching. However, through an empirical audit of real-world Chinese retail networks spanning metropolitan districts and lower-tier counties/townships, we uncover three pervasive failure modes that severely degrade coordinate-centric pipelines: **(1) silent centroid fallback**, where imprecise township or road-only addresses collapse onto administrative centroids, causing both false spatial collisions and false rejections; **(2) dual-frontage commercial parcels**, where two systems record valid yet disjoint road names on opposite sides of the same mall or residential compound; and **(3) same-brand alias and sequence collisions**, where heterogeneous sub-brands and numbered branch names (e.g., *Branch 2* vs. *District Landmark Store*) confound general-purpose text encoders.
 
-To address these challenges without incurring external geocoding noise or API costs, we present a **geocoding-free, risk-controlled retail ER framework** combining four synergistic components: (i) ontology-guided structured decomposition of store names and Chinese addresses with homophone tolerance; (ii) a **training-free Canonical Address Graph** that merges homophone, substring, and directional-road anchor variants and performs IDF-weighted 2-hop/4-hop sparse propagation to bridge dual-frontage and cross-district mislabeled records in milliseconds; (iii) **cascaded CrossEncoder reranking** coupled with **global 1-to-1 Hungarian assignment**, cutting neural reranking cost by over 4× while eliminating many-to-one collisions; and (iv) **Split Conformal Prediction** over an independent calibration set to provide finite-sample false-match-rate (FMR) guarantees ($\text{FMR} \le \alpha$) for automated acceptance. Extensive experiments on [N] real-world Chinese retail matching datasets totaling [M] store pairs across urban and rural regions demonstrate that our system outperforms geocoding-based, neural, and zero-shot LLM baselines while reducing manual audit workload by over [X]% under strict statistical risk bounds.
+To address these challenges without incurring external geocoding noise or API costs, we present a **geocoding-free, risk-controlled retail ER framework** combining four synergistic components: (i) ontology-guided structured decomposition of store names and Chinese addresses with homophone tolerance; (ii) a **training-free Canonical Address Graph** that merges homophone, substring, and directional-road anchor variants and performs IDF-weighted 2-hop/4-hop sparse propagation to bridge dual-frontage and cross-district mislabeled records in milliseconds; (iii) **cascaded CrossEncoder reranking** coupled with **global 1-to-1 Hungarian assignment**, cutting neural reranking cost by over 4× while eliminating many-to-one collisions; and (iv) **Split Conformal Prediction** over a strictly independent random calibration set with hard runtime validity gates to provide finite-sample Type-I false-positive-rate guarantees among non-matches ($\text{FPR} \le \alpha$) for automated acceptance. Extensive experiments on [N] real-world Chinese retail matching datasets totaling [M] store pairs across urban and rural regions demonstrate that our system outperforms geocoding-based, neural, and zero-shot LLM baselines while reducing manual audit workload by over [X]% under strict statistical risk bounds.
 
 ---
 
@@ -35,7 +35,7 @@ To address these challenges without incurring external geocoding noise or API co
    - 贡献 1：系统刻画中国下沉零售跨系统实体对齐的三大长尾失效模式，并首次分层（城区 vs 乡镇）实证量化传统地理编码的精度崩塌。
    - 贡献 2：提出 **Zero-Training Canonical Address Graph**（规范地址图），融合三段式店名拆分、中文地址要素解析、拼音同音与 AOI 包含归并、IDF 多跳稀疏传播，在零地理编码依赖下破解双面临街与跨区标错。
    - 贡献 3：设计 **Cascaded Reranking + 1-to-1 Hungarian Assignment** 架构，在消费级硬件上实现 4× 提速并消除多对一冲突。
-   - 贡献 4：将 **Split Conformal Prediction** 引入实体匹配放行门控，给出可向业务承诺 SLA（$\text{FMR} \le \alpha$）的统计置信边界，并开源脱敏基准与可配置 YAML 本体引擎。
+   - 贡献 4：将 **Split Conformal Prediction** 引入实体匹配放行门控，在独立随机校准集与硬校验门控下给出有限样本 Type-I 误接受率边界（$\text{FPR} \le \alpha$，同时明确区分 $\text{FDP}/\text{FDR}$），并开源脱敏基准与可配置 YAML 本体引擎。
 
 ---
 
@@ -47,15 +47,15 @@ To address these challenges without incurring external geocoding noise or API co
 | :--- | :--- | :--- | :--- |
 | **Geo-ER** (Balsebre et al.) | 2022 | 文本 + 经纬度 + 邻域 GAT | 依赖输入坐标；未解决中文乡镇模糊地址的质心退化问题 |
 | **MGeo / ERNIE-GeoL** | KDD 2022 / arXiv 2023 | 地理上下文多模态预训练 | 面向高德/百度地图自有 GIS 底图；企业跨表场景无内部底图与坐标，我们可将其作为前端要素解析器集成 |
-| **StructAM** | ACL 2024 | LM + GraphSAGE 地址结构图 | 需针对特定数据集端到端训练 GNN；本文面向冷启动新零售商，采用零训练规范锚点图 + 1-to-1 全局分配 + 风险控制 |
+| **StructAM** | LREC-COLING 2024 | LM + GraphSAGE 地址结构图 | 需针对特定数据集端到端训练 GNN；本文面向冷启动新零售商，采用零训练地理作用域规范锚点图 + 1-to-1 全局分配 + 风险控制 |
 | **Amazon Address Graph** | SIGSPATIAL / EMNLP 2024 | 历史派送弱监督构建地址图 | 依赖亿级历史物流妥投轨迹作为弱监督信号；本文解决**无历史轨迹、两表冷启动**的企业数据集成 |
-| **ALER / AnyMatch** | 2024 / PVLDB 2025 | 主动学习采样 / 小模型微调 | 聚焦通用二分类 ER，未考虑地理双面临街、1-to-1 全局互斥与共形预测 FMR 风险保证 |
+| **ALER / AnyMatch** | 2024 / PVLDB 2025 | 主动学习采样 / 小模型微调 | 聚焦通用二分类 ER，未考虑地理双面临街、1-to-1 全局互斥与共形预测 Type-I FPR 风险保证 |
 
 ---
 
 ## Section 3: Problem Formulation & Empirical Failure Analysis（问题定义与实证分析）
 
-1. **形式化定义**：给定品牌商门店集合 $Q$ 与零售系统主数据集合 $C$，求带拒识选项（$\varnothing$）的一对一映射 $\pi: Q \to C \cup \{\varnothing\}$，在满足自动放行集合 $Q_{\text{auto}}$ 的经验误匹配率 $\text{FMR}(Q_{\text{auto}}) \le \alpha$ 的约束下，最大化自动放行覆盖率 $|Q_{\text{auto}}|/|Q|$ 与整体 F1。
+1. **形式化定义**：给定品牌商门店集合 $Q$ 与零售系统主数据集合 $C$，求带拒识选项（$\varnothing$）的一对一映射 $\pi: Q \to C \cup \{\varnothing\}$，在满足自动放行门控的 Type-I 误接受率 $\mathbb{P}(\text{accept} \mid y=0) \le \alpha$（并同步报告经验 $\text{FDP}$）的约束下，最大化自动放行覆盖率 $|Q_{\text{auto}}|/|Q|$ 与配对级 F1。
 2. **实证分析（需学生用大数据集补齐统计占比）**：
    - 统计数据集中 `城区 vs 乡镇` 比例、`双面临街` 占比、`跨区标错` 占比、`同品牌异名/序号店` 占比；
    - 给出 **Table 1 / Figure 2**：调用商业地理编码 API 在城区桶 vs 乡镇桶的真实定位误差分布（箱线图）与距离阈值误杀率。
@@ -115,14 +115,14 @@ To address these challenges without incurring external geocoding noise or API co
 2. **BGE-large-zh-v1.5 (Bi-encoder only)**（纯双塔向量基线）
 3. **BGE + CrossEncoder (Full)**（传统两阶段精排基线）
 4. **Geocoding + Distance Gate**（调用高德/百度地理编码 + 200m/500m/2km 阈值，**核心对照！**）
-5. **MGeo / StructAM (ACL 2024)**（地理预训练模型 & 开源地址结构图基线）
+5. **MGeo / StructAM (LREC-COLING 2024)**（地理预训练模型 & 开源地址结构图基线）
 6. **LLM Zero-Shot (Qwen-Max / GPT-4o)**（对比 Top-1 F1、推理延迟与单千条 API 成本）
 7. **Ours (Full Pipeline)**（汇报 Precision、Recall、F1、1-to-1 Conflict Rate、End-to-End Latency）
 
 ### 5.3 必须完成的 3 组深度分析实验
 1. **Table 3 · 消融实验（Ablation Study）**：依次移除 `Slot Parsing`、`Pinyin Homophone`、`Canonical Graph Merging`、`AddressGraph`、`Hungarian 1-to-1`、`Cascade Reranking`，汇报 F1 与耗时变化。
 2. **Figure 3 · 分层失效对比图（杀手锏图表！）**：在 **城区 vs 乡镇** 和 **单面临街 vs 双面临街** 两个维度上，对比 `Geocoding + Distance` 与 `Ours` 的 F1 差距，直观呈现地理编码在乡镇与双面临街场景的精度崩塌。
-3. **Figure 4 · Conformal SLA 校准曲线**：在独立随机校准集（确保 $n_{\text{neg}} \ge 100$）上测试 $\alpha \in \{0.01, 0.02, 0.05, 0.10\}$，绘制 `Target Risk α` vs `Empirical FMR on Test Set` 与 `Auto-Accept Coverage`，验证实际 FMR 严格落在对角线下方。
+3. **Figure 4 · Conformal 风险校准曲线**：在独立随机校准集（确保 $n_{\text{neg,cal}} \ge 100$）上测试 $\alpha \in \{0.01, 0.02, 0.05, 0.10\}$，绘制 `Target Risk α` vs `Empirical Type-I FPR on Test Set`、`Empirical FDP` 与 `Auto-Accept Coverage`，验证实际 Type-I FPR 严格落在对角线下方。
 
 ### 5.4 防拒稿红线清单（学生跑实验前必查）
 - [ ] **严禁数据泄露**：校准集 $\mathcal{D}_{\text{cal}}$ 与测试集 $\mathcal{D}_{\text{test}}$ 必须严格物理隔离；

@@ -202,8 +202,9 @@ def build_topology(pbf_path: str, bbox: Tuple[float, float, float, float], radiu
                         road_same_block[blist[j]].add(blist[i])
 
     # 4. Directed Relative-Direction Edges between nearby OSM AOIs (< 300m):
-    #    Enables Qualitative Spatial Reasoning (QSR) composition:
-    #    (Store_A, EAST_MID, Ref) + OSM(AOI_B, EAST_MID, Ref) => Store_A == Store_B
+    #    Provides Qualitative Spatial Reasoning (QSR) spatial-compatibility evidence
+    #    (NOT identity equivalence): narrows candidates when (Store_A, DIR, Ref) is
+    #    spatially compatible with OSM(AOI_B, DIR, Ref).
     #    Uses only relative (dx, dy) inside OSM -> 100% immune to GCJ-02 offset!
     t_dir = time.time()
     # Deduplicate AOIs by name (keep first representative point)

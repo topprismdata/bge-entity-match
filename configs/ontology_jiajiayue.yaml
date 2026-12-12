@@ -48,12 +48,13 @@ region_prefixes:
   - 烟台
 
 weights:
-  ce_full: 0.30
-  ce_addr: 0.12
-  slot_score: 0.30
-  graph_sim: 0.13
-  bge_full: 0.08
-  bge_addr: 0.07
+  fast_slot: 0.45
+  fast_bge_full: 0.30
+  fast_bge_addr: 0.25
+  fast_graph: 0.12
+  ce_residual_alpha: 0.15
+  ce_full_share: 0.75
+  ce_addr_share: 0.25
   same_district_bonus: 0.02
 
 thresholds:

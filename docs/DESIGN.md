@@ -52,7 +52,7 @@ Raw Tables (Query Q, Candidate C) + YAML Domain Ontology (configs/ontology_*.yam
         ▼
 [Stage 5] Risk-Controlled Acceptance & Side-by-Side Audit Export (scripts/calibrate_fusion.py)
   ├─ Active Learning queue export (uncertainty + margin sampling)
-  ├─ Split Conformal Prediction threshold (FMR <= alpha on independent hold-out calibration set)
+  ├─ Split Conformal Prediction threshold (Type-I FPR <= alpha on strictly independent random calibration split, hard-gated)
   └─ 4-Sheet Side-by-Side Excel (Overview / Side-by-Side Detail / Review Queue / Reverse Coverage)
 ```
 
@@ -78,4 +78,4 @@ Raw Tables (Query Q, Candidate C) + YAML Domain Ontology (configs/ontology_*.yam
 3. **Conformal Calibration 严格隔离**：
    - 主动学习（AL）采样集仅用于拟合元融合权重；
    - Split Conformal 阈值 $\hat{q}_{1-\alpha}$ 必须在**独立随机留出校准集**上计算，且需满足 $n_{\text{neg}} \ge \lceil 1/\alpha \rceil - 1$；
-   - 评估经验误匹配率（Empirical FMR）必须在完全独立的测试集上进行，严禁数据泄露。
+   - 评估经验 Type-I 误接受率（Empirical FPR among non-matches）与误发现比例（FDP）必须在完全独立的测试集上进行，严禁数据泄露；且部署推理前必须通过 `validate_calibrator` 硬门控。

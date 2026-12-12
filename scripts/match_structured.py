@@ -43,7 +43,7 @@ from transformers import AutoModel, AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from address_graph import AddressGraph
-from calibrate_fusion import export_al_queue, predict_calibrated_prob
+from calibrate_fusion import export_al_queue, predict_calibrated_prob, validate_calibrator
 from parse_entity import (
     AddressParser,
     compute_slot_alignment,
@@ -165,10 +165,13 @@ def parse_dataframe(
     name2_col: Optional[str] = None,
     addr2_col: Optional[str] = None,
     town_col: Optional[str] = None,
+    city_col: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     parsed_list = []
     for idx, row in df.iterrows():
         dist = normalize_district(row.get(dist_col, ""), ontology) if dist_col and dist_col in df.columns else ""
+        city_val = normalize_common(row.get(city_col, ""), ontology) if city_col and city_col in df.columns else ""
+        scope = city_val or "DEFAULT_SCOPE"
         n1 = parse_store_name(row.get(name_col, ""), ontology, known_districts)
         n2 = parse_store_name(row.get(name2_col, ""), ontology, known_districts) if name2_col and name2_col in df.columns else {"subbrand": "", "branch_loc": "", "branch_seq": ""}
         a1 = addr_parser.parse(row.get(addr_col, ""))
@@ -200,6 +203,7 @@ def parse_dataframe(
             "raw_addr": "" if pd.isna(row.get(addr_col)) else str(row.get(addr_col)),
             "raw_addr2": "" if (not addr2_col or addr2_col not in df.columns or pd.isna(row.get(addr2_col))) else str(row.get(addr2_col)),
             "dist": dist,
+            "scope": scope,
             "town": town,
             "subbrand": n1["subbrand"] or n2["subbrand"],
             "branch_locs": branch_locs,
@@ -244,10 +248,12 @@ def run_pipeline(args):
         q_df, args.q_id, args.q_name, args.q_addr, args.q_district,
         ontology, addr_parser, known_dist_list,
         name2_col=args.q_name2, addr2_col=args.q_addr2, town_col=args.q_town,
+        city_col=args.q_city,
     )
     c_parsed = parse_dataframe(
         c_df, args.c_id, args.c_name, args.c_addr, args.c_district,
         ontology, addr_parser, known_dist_list,
+        city_col=args.c_city,
     )
 
     # Stage 2: Dual-channel BGE bi-encoder (load model once)
@@ -272,7 +278,13 @@ def run_pipeline(args):
     graph_sim = np.zeros((n_q, n_c), dtype=np.float64)
     if not args.no_graph:
         t_g = time.time()
-        addr_graph = AddressGraph(q_parsed, c_parsed, osm_topology_path=args.osm_topology)
+        strip_prefixes = list(ontology.get("region_prefixes", [])) + known_dist_list
+        addr_graph = AddressGraph(
+            q_parsed,
+            c_parsed,
+            osm_topology_path=args.osm_topology,
+            strip_prefixes=strip_prefixes,
+        )
         graph_sim = addr_graph.get_similarity_matrix()
         osm_hits = len(addr_graph.osm_evidence) if args.osm_topology else 0
         print(
@@ -321,12 +333,13 @@ def run_pipeline(args):
     ev_map: Dict[tuple, str] = {}
     fast_mat = np.full((n_q, n_c), -1.0, dtype=np.float64)
 
-    w_cf = float(weights.get("ce_full", 0.30))
-    w_ca = float(weights.get("ce_addr", 0.12))
-    w_sl = float(weights.get("slot_score", 0.30))
-    w_gr = float(weights.get("graph_sim", 0.13))
-    w_bf = float(weights.get("bge_full", 0.08))
-    w_ba = float(weights.get("bge_addr", 0.07))
+    w_f_sl = float(weights.get("fast_slot", 0.45))
+    w_f_bf = float(weights.get("fast_bge_full", 0.30))
+    w_f_ba = float(weights.get("fast_bge_addr", 0.25))
+    w_f_gr = float(weights.get("fast_graph", 0.12))
+    ce_res_alpha = float(weights.get("ce_residual_alpha", 0.15))
+    ce_full_share = float(weights.get("ce_full_share", 0.75))
+    ce_addr_share = float(weights.get("ce_addr_share", 0.25))
     w_db = float(weights.get("same_district_bonus", 0.02))
     high_th = float(thresholds.get("high_confidence", 0.76))
 
@@ -336,8 +349,8 @@ def run_pipeline(args):
         slot_mat[qi, ci] = sl_s
         ev_map[(qi, ci)] = ev
         g_s = float(graph_sim[qi, ci])
-        base = 0.45 * sl_s + 0.30 * max(0.0, sim_full[qi, ci]) + 0.25 * max(0.0, sim_addr[qi, ci])
-        f_sc = base if args.no_graph else min(1.0, base + 0.12 * g_s)
+        base = w_f_sl * sl_s + w_f_bf * max(0.0, sim_full[qi, ci]) + w_f_ba * max(0.0, sim_addr[qi, ci])
+        f_sc = base if args.no_graph else min(1.0, base + w_f_gr * g_s)
         if same_dist:
             f_sc += w_db
         fast_mat[qi, ci] = f_sc
@@ -398,8 +411,8 @@ def run_pipeline(args):
                 # Scale-consistent residual fusion with fast_score:
                 # preserves slot+graph anchor strength on dual-frontage stores while letting
                 # CrossEncoder sharpen semantic discrimination in the gray zone.
-                ce_blend = 0.75 * f_s + 0.25 * a_s
-                sc = 0.85 * fast_mat[qi, ci] + 0.15 * ce_blend
+                ce_blend = ce_full_share * f_s + ce_addr_share * a_s
+                sc = (1.0 - ce_res_alpha) * fast_mat[qi, ci] + ce_res_alpha * ce_blend
                 fused_mat[qi, ci] = min(1.0, sc)
         else:
             print("[4/5] All queries passed fast high-confidence gate; CrossEncoder skipped.", file=sys.stderr)
@@ -442,16 +455,27 @@ def run_pipeline(args):
         if is_q_dup[qi]:
             assigned[qi] = assigned[seen_q[q_ids[qi]]]
 
-    # Optional calibrated meta-fusion & Conformal Prediction SLA thresholds
+    # Optional calibrated meta-fusion & Split Conformal Prediction SLA thresholds
     calibrator = None
     if args.calibrator and Path(args.calibrator).exists():
         with open(args.calibrator, "r", encoding="utf-8") as f:
-            calibrator = json.load(f)
-        print(
-            f"[Calibrator] Loaded {args.calibrator} "
-            f"(alpha={calibrator.get('alpha')}, accept_th={calibrator.get('conformal_accept_th')})",
-            file=sys.stderr,
-        )
+            raw_cal = json.load(f)
+        is_valid_cal, cal_reason = validate_calibrator(raw_cal)
+        if is_valid_cal:
+            calibrator = raw_cal
+            print(
+                f"[Calibrator] Loaded valid Split-Conformal calibrator {args.calibrator} "
+                f"(alpha={calibrator.get('alpha')}, accept_th={calibrator.get('conformal_accept_th')}, "
+                f"n_neg_cal={calibrator.get('calibration_stats', {}).get('n_neg_cal')})",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"[Calibrator REJECTED] {args.calibrator} failed statistical validity gate; "
+                f"disabling Conformal SLA auto-acceptance and falling back to heuristic routing. "
+                f"Reason: {cal_reason}",
+                file=sys.stderr,
+            )
 
     # Stage 5: Build side-by-side output workbook
     print(f"[5/5] Exporting side-by-side workbook to {args.output}...", file=sys.stderr)
@@ -539,7 +563,8 @@ def run_pipeline(args):
                 ], dtype=np.float64)
                 p_cal = predict_calibrated_prob(calibrator, fvec)
                 cal_prob = round(p_cal, 4)
-                if p_cal >= float(calibrator["conformal_accept_th"]) and same_d:
+                # Strict '>' acceptance rule ensures tie-safe finite-sample Split Conformal validity
+                if p_cal > float(calibrator["conformal_accept_th"]) and same_d:
                     status = "高置信匹配"
                 elif p_cal < float(calibrator.get("reject_th", 0.35)):
                     status = "未匹配"
@@ -707,11 +732,13 @@ def main():
     ap.add_argument("--q-addr", required=True)
     ap.add_argument("--q-addr2", default=None, help="Optional secondary query address (e.g., Amap address)")
     ap.add_argument("--q-district", default=None)
+    ap.add_argument("--q-city", default=None, help="Optional query city column for spatial scope isolation")
     ap.add_argument("--q-town", default=None)
     ap.add_argument("--c-id", required=True)
     ap.add_argument("--c-name", required=True)
     ap.add_argument("--c-addr", required=True)
     ap.add_argument("--c-district", default=None)
+    ap.add_argument("--c-city", default=None, help="Optional candidate city column for spatial scope isolation")
     ap.add_argument("--ontology", default=None, help="Path to YAML ontology config")
     ap.add_argument("--model", default="BAAI/bge-large-zh-v1.5")
     ap.add_argument("--reranker", default="BAAI/bge-reranker-v2-m3")

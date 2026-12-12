@@ -118,7 +118,7 @@ Key edge cases resolved automatically with zero hardcoding: cross-district misla
 
 ### What the evidence does not yet prove
 - Benchmark 2 is a single-city pilot (122 × 231); multi-city, multi-brand large-scale validation (3,000–10,000+ pairs) is tracked in [docs/paper_draft_pathA.md](docs/paper_draft_pathA.md).
-- Split Conformal Prediction requires an independent random hold-out calibration set with $n_{\text{neg}} \ge \lceil 1/\alpha \rceil - 1$ negative examples for formal finite-sample FMR guarantees.
+- Split Conformal Prediction requires strictly separated `--train-labeled` and independent random `--cal-labeled` splits with $n_{\text{neg,cal}} \ge \lceil 1/\alpha \rceil - 1$ negative examples for formal finite-sample Type-I FPR guarantees among non-matches ($\mathbb{P}(\text{accept} \mid y=0) \le \alpha$); `validate_calibrator` disables SLA mode if any precondition fails.
 
 ---
 
@@ -165,9 +165,10 @@ python3 scripts/match_structured.py \
 python3 scripts/calibrate_fusion.py export-queue \
   --match-xlsx matched_side_by_side.xlsx --output al_queue.xlsx --n 20
 
-# Step 2: Fit L2 meta-fusion weights + Conformal threshold (FMR <= alpha)
+# Step 2: Fit L2 meta-fusion weights on --train-labeled & calibrate on INDEPENDENT --cal-labeled (Type-I FPR <= alpha)
 python3 scripts/calibrate_fusion.py fit \
-  --labeled calibration_labeled.xlsx --alpha 0.02 --output configs/calibrator.json
+  --train-labeled train_labeled.xlsx --cal-labeled random_cal_labeled.xlsx \
+  --alpha 0.02 --output configs/calibrator.json
 
 # Step 3: Run inference with calibrated probabilities & Conformal acceptance gate
 python3 scripts/match_structured.py ... --calibrator configs/calibrator.json
@@ -199,7 +200,8 @@ python3 scripts/cached_match.py match --query stores.csv --candidates enterprise
 | Mode | Script | Best For |
 | :--- | :--- | :--- |
 | **Structured Match (v2.5)** | `scripts/match_structured.py` | Same-brand / multi-system retail store matching, imprecise Chinese addresses, 1-to-1 assignment, side-by-side audit Excel |
-| **Conformal Calibration** | `scripts/calibrate_fusion.py` | Active learning queue export + meta-fusion weight fitting + Split Conformal FMR risk bounds |
+| **Conformal Calibration** | `scripts/calibrate_fusion.py` | Active learning queue export + independent-split meta-fusion fitting + hard-gated Split Conformal Type-I FPR bounds |
+| **Negative Controls (CI)** | `tests/test_negative_controls.py` | 10 structural & statistical negative controls (`NC01–NC10`: cross-city scope isolation, QSR conflicts, Conformal gates) |
 | **Simple Match** | `scripts/match.py` | One-shot cross-table semantic matching |
 | **Cached Match** | `scripts/cached_match.py` | Repeated queries against large static registries (100K+ candidates) |
 | **Experiment / A-B Mode** | `scripts/experiment.py`, `scripts/experiment_cross.py` | Systematic Top-K / city-filter / CrossEncoder evaluation |
@@ -217,12 +219,14 @@ topo-er/
 ├── configs/
 │   ├── ontology_default.yaml        # Generic retail ontology template
 │   ├── ontology_jiajiayue.yaml      # Example brand/region ontology (zero-code adaptation)
-│   ├── osm_yantai_topology.json     # Offline Yantai OSM road-intersection & AOI-road topology prior
-│   └── calibrator_jiajiayue.json    # Example Conformal calibrator output
+│   └── osm_yantai_topology.json     # Offline OSM 3-layer topology prior (ODbL 1.0, see DATA_LICENSE_ODbL.md)
+├── tests/
+│   └── test_negative_controls.py    # NC01–NC10 structural & statistical negative-control suite
+├── DATA_LICENSE_ODbL.md             # Code (Apache-2.0) vs. OSM-derived data (ODbL 1.0) notice
 ├── docs/
 │   ├── DESIGN.md                    # v2.5 geocoding-free architecture & statistical red lines
-│   └── paper_draft_pathA.md         # Industrial research paper blueprint & evaluation protocol
-│   └── paper_v1_draft.md            # Full v2.0 research paper draft (5-round audited)
+│   ├── paper_draft_pathA.md         # Industrial research paper blueprint & evaluation protocol
+│   └── paper_v1_draft.md            # Full v2.1 research paper draft (technical-review aligned)
 └── scripts/
     ├── build_osm_topology.py        # Offline OSM (.osm.pbf) road & AOI spatial topology extractor
     ├── parse_entity.py              # 3-part store name & hierarchical Chinese address parser (+ optional MGeo)

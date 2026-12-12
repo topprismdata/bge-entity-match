@@ -58,7 +58,7 @@
         │
         ▼
 [4] 风险可控放行 & 并排核对导出 (scripts/calibrate_fusion.py)
-    ├─ 主动学习不确定性队列导出 + Split Conformal Prediction 统计放行门控（FMR <= alpha）
+    ├─ 主动学习不确定性队列导出 + 独立划分 Split Conformal Prediction 硬门控（Type-I FPR <= alpha）
     └─ 4-Sheet 并排对比 Excel（总览 / 并排明细 / 待复核清单 / 候选反向覆盖，含槽位命中证据）
 ```
 
@@ -102,9 +102,10 @@ python3 scripts/match_structured.py \
 python3 scripts/calibrate_fusion.py export-queue \
   --match-xlsx matched_side_by_side.xlsx --output al_queue.xlsx --n 20
 
-# 第二步：在独立随机校准集上拟合元融合权重与 Conformal 放行阈值（FMR <= 0.02）
+# 第二步：在训练集拟合元融合权重，并在独立随机校准集上计算 Split Conformal 阈值（Type-I FPR <= 0.02）
 python3 scripts/calibrate_fusion.py fit \
-  --labeled calibration_labeled.xlsx --alpha 0.02 --output configs/calibrator.json
+  --train-labeled train_labeled.xlsx --cal-labeled random_cal_labeled.xlsx \
+  --alpha 0.02 --output configs/calibrator.json
 
 # 第三步：加载校准器运行推理
 python3 scripts/match_structured.py ... --calibrator configs/calibrator.json
@@ -139,7 +140,8 @@ python3 scripts/cached_match.py match \
 | 模式 | 入口脚本 | 适用场景 |
 | :--- | :--- | :--- |
 | **1. 结构化门店匹配（v2.5 推荐）** | `scripts/match_structured.py` | 同品牌/多系统零售门店对齐、乡镇模糊地址、双面临街、1-to-1 全局匹配、并排审核表导出 |
-| **2. 主动学习与共形校准** | `scripts/calibrate_fusion.py` | 自动筛选高困惑度样本、拟合元融合权重、计算有限样本 FMR 放行阈值 |
+| **2. 主动学习与共形校准** | `scripts/calibrate_fusion.py` | 自动筛选高困惑度样本、独立划分拟合元融合权重、硬门控 Type-I FPR 放行阈值 |
+| **2b. 负控与结构测试** | `tests/test_negative_controls.py` | 10 项核心负控单元测试（`NC01–NC10`：跨城隔离、QSR 方位冲突、Conformal 门控） |
 | **3. 简单匹配** | `scripts/match.py` | 一次性双表语义匹配 |
 | **4. 缓存匹配** | `scripts/cached_match.py` | 候选库庞大（10W+）且需反复查询的场景 |
 | **5. 实验与 A/B 对比模式** | `scripts/experiment.py`, `scripts/experiment_cross.py` | 系统探索 Top-K / 城市分治 / CrossEncoder 增益 |
@@ -157,12 +159,14 @@ topo-er/
 ├── configs/
 │   ├── ontology_default.yaml        # 通用零售本体默认配置
 │   ├── ontology_jiajiayue.yaml      # 家家悦/烟台领域本体配置示例
-│   ├── osm_yantai_topology.json     # 烟台市离线 OSM 路网交叉与 AOI 临街拓扑先验（671 KB）
-│   └── calibrator_jiajiayue.json    # 共形校准器输出示例
+│   └── osm_yantai_topology.json     # 烟台市离线 OSM 三层拓扑先验（ODbL 1.0，详见 DATA_LICENSE_ODbL.md）
+├── tests/
+│   └── test_negative_controls.py    # NC01–NC10 负控与结构完整性单元测试
+├── DATA_LICENSE_ODbL.md             # 代码（Apache-2.0）与 OSM 衍生数据（ODbL 1.0）许可分离声明
 ├── docs/
 │   ├── DESIGN.md                    # v2.5 免地理编码架构设计文档与统计红线
 │   ├── paper_draft_pathA.md         # 顶会论文大纲与多城市实验执行手册
-│   └── paper_v1_draft.md            # 完整英文论文初稿（5轮自检修订版 v2.0）
+│   └── paper_v1_draft.md            # 完整英文论文初稿（评审整改版 v2.1）
 └── scripts/
     ├── build_osm_topology.py        # 离线 OSM (.osm.pbf) 路网交叉与 AOI 临街拓扑抽取器
     ├── parse_entity.py              # 三段式门店名 + 中文地址要素解析（含拼音同音与可选 MGeo）
@@ -210,4 +214,4 @@ topo-er/
 - 架构设计与统计红线：[docs/DESIGN.md](docs/DESIGN.md)
 - AI Agent 协作手册：[AGENTS.md](AGENTS.md)
 - 论文草稿与大规模实验协议：[docs/paper_draft_pathA.md](docs/paper_draft_pathA.md)
-- 核心参考模型与论文：`BAAI/bge-large-zh-v1.5`、`BAAI/bge-reranker-v2-m3`、阿里 `MGeo (GeoETA)`、百度 `ERNIE-GeoL (KDD 2022)`、`StructAM (ACL 2024)`、Amazon `Address Graph (SIGSPATIAL/EMNLP 2024)`、`ALER (PVLDB 2025)`、Split Conformal Prediction。
+- 核心参考模型与论文：`BAAI/bge-large-zh-v1.5`、`BAAI/bge-reranker-v2-m3`、阿里 `MGeo (GeoETA)`、百度 `ERNIE-GeoL (KDD 2022)`、`StructAM (LREC-COLING 2024)`、Amazon `Address Graph (SIGSPATIAL/EMNLP 2024)`、`ALER (PVLDB 2025)`、Split Conformal Prediction、Jin & Candès (`JMLR 2023`)。
